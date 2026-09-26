@@ -32,13 +32,35 @@ Read `.sdl-dos-ports/shared/tests/probes/README.md` before starting.
 - Single `.c` file, roughly 150-300 lines.
 - Timing via PIT (port 0x40, mode-2 channel-0 reads) for ms-resolution, or
   RDTSC (`__asm__ volatile ("rdtsc" : "=A"(t))` on DJGPP) for
-  cycle-resolution -- gives a 64-bit cycle counter on P54C+.
+  cycle-resolution -- gives a 64-bit cycle counter on P54C+. Gate RDTSC on
+  `CPUID`'s TSC bit and give it a killswitch: from a real-mode (V86)
+  program it hard-hangs the g2k Pentium OverDrive under EMM386 (power
+  cycle to recover); DJGPP protected-mode probes have not been affected on
+  that rig, but read `docs/timing.md`'s RDTSC section before reaching for
+  it, and never call it from a real-mode helper.
 - Output: a single `<NAME>.LOG` file in the working directory. Report
   min/median/mean/p95/max, not just a single mean -- tail latency often
   matters more than the average.
 - No env vars for a standalone probe unless genuinely needed -- take
   command-line args instead.
-- `stubedit minstack=2048k` post-link.
+- `stubedit minstack=2048k` post-link. **Verify it landed on the binary
+  you actually stage, not a same-size/same-timestamp sibling.** DJGPP's
+  `gcc`/stubify step normalizes case and can emit a second copy of the
+  executable alongside the `-o` target with a lowercased extension --
+  only the `-o` target itself gets `stubedit`'d. On a case-sensitive
+  build host these are two different files: an uppercase 8.3 `-o` target
+  (per the naming convention below) gets its intended 2048k stack, while
+  its lowercase-extension sibling silently sits at DJGPP's 512k default,
+  never touched by the stubedit step. Same size, same timestamp, easy to
+  hash the wrong one and never notice -- found via dossage/Passage's
+  real-hardware probe work (2026-08-31) when a byte-for-byte hash
+  verification on the rig side caught a mismatch. A lowercase `-o`
+  target (as a normal game build typically uses) doesn't hit this --
+  stubify's output lands on the same file either way -- so this is
+  specific to uppercase 8.3 probe/tool targets, not something every
+  build needs to guard against. `rm` the byproduct after build, or hash
+  and verify the stack size of whatever file you actually stage rather
+  than assuming the `-o` name is the only one that exists.
 
 ## Naming
 
@@ -47,6 +69,13 @@ Read `.sdl-dos-ports/shared/tests/probes/README.md` before starting.
 
 ## Hard constraints
 
+  **Do not "check" the value with a bare `stubedit FILE minstack`:** a
+  key with no `=value` is treated as setting it to empty, and stubedit
+  silently writes 0 -- the binary then exits at load with no message at
+  all, on DOSBox-X and real hardware alike (hit on 2026-09-03 while
+  staging a probe for the vcctrl rig). Read the field back instead:
+  `xxd -s 0x214 -l 4 -e FILE.EXE` prints the minstack dword of the
+  go32stub header (expect `00200000` for 2048k).
 - **No SDL, no game engine, no C++.** Pure C + DJGPP libc + DPMI.
 - **8.3 filenames everywhere.**
 - **Frame predictions as hypotheses.** The probe measures; don't assert a
@@ -74,8 +103,8 @@ Read `.sdl-dos-ports/shared/tests/probes/README.md` before starting.
 
 ## What you do NOT do
 
-- Don't author patches against `shared/patches/` or this port's own engine
-  patches.
+- Don't author patches -- not this port's own vendored `patches/SDL/`,
+  not `patches/<engine>/`, not the hub's own `shared/patches/`.
 - Don't run real-hardware sessions yourself (realhw).
 - Don't do deep analysis of live-binary instrumentation (that's a separate
   hat, if this port has a dedicated perf-campaign specialist).

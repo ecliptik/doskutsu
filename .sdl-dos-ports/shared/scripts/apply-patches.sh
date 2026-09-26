@@ -13,25 +13,52 @@
 #   3. If a patch fails to apply, abort the `git am` cleanly, print the
 #      failing path, and exit non-zero.
 #
+# patches/<name>/ is a real, port-owned directory for every vendor,
+# including a shared vendor like SDL or SDL_mixer -- scripts/new-port.sh
+# seeds it with a one-time copy of the hub's current patch series at
+# scaffold time (not a symlink into .sdl-dos-ports/), so a port builds
+# standalone from a plain `git clone`, no hub reach-back needed for
+# patches specifically. This script needs no special-casing either way;
+# it applies whatever real files are in patches/<name>/. See
+# docs/patch-conventions.md.
+#
+# SAFETY: step 1's `git reset --hard` is destructive to anything sitting
+# uncommitted in that vendor tree -- including hours of real investigation
+# work, not just patch-series churn (a real incident: uncommitted
+# vendor-tree edits were nearly lost to a routine `apply-patches.sh` run
+# invoked for an unrelated vendor's patch review). Before resetting a
+# vendor tree, this script refuses if that tree has uncommitted changes,
+# unless APPLY_PATCHES_FORCE=1 is set. Commit (even to a scratch branch)
+# or stash before running this against a vendor tree you're actively
+# editing by hand.
+#
 # Run AFTER scripts/fetch-sources.sh (the patches assume the vendor tree
 # is populated and at the pinned SHA).
 #
 # Usage:
-#   ./scripts/apply-patches.sh             # apply to all vendors
-#   ./scripts/apply-patches.sh nxengine-evo # only the named vendor
+#   ./scripts/apply-patches.sh                    # apply to all vendors
+#   ./scripts/apply-patches.sh nxengine-evo        # only the named vendor
+#   APPLY_PATCHES_FORCE=1 ./scripts/apply-patches.sh nxengine-evo
+#                                                   # override the uncommitted-changes refusal
 
 set -euo pipefail
 
 # REPO_ROOT is the CALLER's repo root, not this script's own location --
 # see the matching comment in fetch-sources.sh. patches/<name>/ is expected
-# to exist under the caller's own repo; for a vendor whose patch series is
-# actually shared (e.g. SDL), the port repo carries patches/SDL as a
-# symlink into .sdl-dos-ports/shared/patches/sdl3-dos/ (scripts/new-port.sh
-# sets this up) so this script needs no special-casing.
+# to exist under the caller's own repo -- real, vendored files for every
+# vendor, including a vendor whose series originated in the hub (SDL,
+# SDL_mixer: scripts/new-port.sh seeds patches/SDL, patches/SDL_mixer with
+# a one-time copy at scaffold time) -- so this script needs no
+# special-casing.
 REPO_ROOT="${SDL_DOS_PORT_ROOT:-$PWD}"
 MANIFEST="$REPO_ROOT/vendor/sources.manifest"
 VENDOR_DIR="$REPO_ROOT/vendor"
 PATCHES_DIR="$REPO_ROOT/patches"
+
+# readlink -f, not $0's dirname: a port invokes this through the symlink at
+# its own scripts/apply-patches.sh, so BASH_SOURCE is that symlink.
+# shellcheck source=./series-sha.sh
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/series-sha.sh"
 
 FILTER=""
 if [[ $# -gt 0 ]]; then
@@ -70,38 +97,21 @@ if command -v flock >/dev/null 2>&1; then
     fi
 fi
 
-apply_one() {
-    local name="$1"
-    local sha="$2"
-    local vendor_path="$VENDOR_DIR/$name"
-    local patches_path="$PATCHES_DIR/$name"
-
-    if [[ ! -d "$vendor_path" ]]; then
-        log "$name: vendor tree not present -- run scripts/fetch-sources.sh first"
-        return 1
-    fi
-
-    # Reset to pinned SHA so patch application is idempotent.
-    if [[ "$sha" != "PIN_ME" ]]; then
-        log "$name: resetting to pinned SHA $sha"
-        (cd "$vendor_path" && git reset --hard "$sha") >/dev/null
-    else
-        log "$name: SHA is PIN_ME, skipping reset (using whatever fetch-sources.sh left)"
-    fi
-
-    # Abort any in-progress `git am` from a previous failed run.
-    if [[ -d "$vendor_path/.git/rebase-apply" ]]; then
-        log "$name: cleaning up stale .git/rebase-apply from prior run"
-        (cd "$vendor_path" && git am --abort) 2>/dev/null || true
-    fi
+# apply_patch_dir -- collect *.patch from $2 (LC_ALL=C lexical order) and
+# `git am` them against the vendor tree at $1. $3 is a human label for log
+# lines. Returns 0 with nothing to do if the directory doesn't exist or is
+# empty.
+apply_patch_dir() {
+    local vendor_path="$1"
+    local patches_path="$2"
+    local label="$3"
+    local name="$4"
 
     if [[ ! -d "$patches_path" ]]; then
-        log "$name: no patches/ directory -- nothing to apply"
+        log "$name: no $patches_path -- nothing to apply ($label)"
         return 0
     fi
 
-    # Collect .patch files in lexical order. If none, that's fine.
-    #
     # LC_ALL=C forces ASCII byte-order sort. Without it, glibc's default
     # locale-aware collation treats `-` (0x2D) as punctuation that gets
     # promoted next to alphabetics -- so a filename like `0014a-...patch`
@@ -118,22 +128,71 @@ apply_one() {
     done < <(find -L "$patches_path" -maxdepth 1 -name '*.patch' -type f -print0 | LC_ALL=C sort -z)
 
     if [[ "${#patches[@]}" -eq 0 ]]; then
-        log "$name: no *.patch files in $patches_path -- nothing to apply"
+        log "$name: no *.patch files in $patches_path -- nothing to apply ($label)"
         return 0
     fi
 
-    log "$name: applying ${#patches[@]} patch(es)"
+    log "$name: applying ${#patches[@]} patch(es) ($label)"
     # git am reads From: headers etc.; git format-patch output is its native input.
     # Pass patches explicitly rather than via stdin so error messages reference
     # the failing file path.
     if ! (cd "$vendor_path" && git am --keep-cr "${patches[@]}"); then
-        log "$name: git am failed -- last patch left conflicts in $vendor_path"
+        log "$name: git am failed ($label) -- last patch left conflicts in $vendor_path"
         log "       Inspect with: (cd $vendor_path && git status)"
         log "       Abort with:   (cd $vendor_path && git am --abort)"
         return 1
     fi
 
-    log "$name: all patches applied cleanly"
+    log "$name: $label applied cleanly"
+}
+
+apply_one() {
+    local name="$1"
+    local sha="$2"
+    local vendor_path="$VENDOR_DIR/$name"
+    local patches_path="$PATCHES_DIR/$name"
+
+    if [[ ! -d "$vendor_path" ]]; then
+        log "$name: vendor tree not present -- run scripts/fetch-sources.sh first"
+        return 1
+    fi
+
+    # Reset to pinned SHA so patch application is idempotent.
+    if [[ "$sha" != "PIN_ME" ]]; then
+        if [[ "${APPLY_PATCHES_FORCE:-0}" != "1" ]]; then
+            local dirty
+            dirty="$(cd "$vendor_path" && git status --porcelain)"
+            if [[ -n "$dirty" ]]; then
+                log "$name: REFUSING to reset -- vendor/$name has uncommitted changes:"
+                echo "$dirty" | sed 's/^/[apply-patches]   /' >&2
+                log "$name: commit or stash them first, or set APPLY_PATCHES_FORCE=1 to discard them"
+                return 1
+            fi
+        fi
+        log "$name: resetting to pinned SHA $sha"
+        (cd "$vendor_path" && git reset --hard "$sha") >/dev/null
+    else
+        log "$name: SHA is PIN_ME, skipping reset (using whatever fetch-sources.sh left)"
+    fi
+
+    # Abort any in-progress `git am` from a previous failed run.
+    if [[ -d "$vendor_path/.git/rebase-apply" ]]; then
+        log "$name: cleaning up stale .git/rebase-apply from prior run"
+        (cd "$vendor_path" && git am --abort) 2>/dev/null || true
+    fi
+
+    if ! apply_patch_dir "$vendor_path" "$patches_path" "patch series" "$name"; then
+        return 1
+    fi
+
+    # Record what was actually applied, so verify-patches-applied.sh can
+    # later catch a patch file edited in place without being re-applied --
+    # which the count comparison alone cannot see. See series-sha.sh.
+    local stamp
+    stamp="$(series_sha_path "$REPO_ROOT" "$name")"
+    mkdir -p "${stamp%/*}"
+    series_sha "$patches_path" > "$stamp"
+    log "$name: recorded series fingerprint $(cut -c1-12 < "$stamp")"
 }
 
 # Walk the manifest

@@ -39,6 +39,19 @@ risk (e.g. two cells writing to the same output path) that only becomes
 obvious from reading the collection code, not from reading the plan
 prose. Flag mismatches before the first cell runs, not after.
 
+**Check `HARDWARE.md`'s known-hardware-issues table for the specific
+card/CPU you're about to test against, before investigating any
+unexplained symptom as if it were new.** It's a living index of real,
+hard-won chip-specific quirks -- a real one: the ATI Mach64 (215CT/-ET)
+silicon physically cannot double-scan, so no 320x200/320x240 VESA mode
+exists on it *at all*, which forces a closest-mode-match to a larger
+mode and has been the trigger condition for multiple downstream bugs
+(stride-caching, missing-centering) that each looked like a fresh defect
+until someone checked whether the card could even produce the requested
+mode in the first place. Five minutes reading this table before a
+campaign starts is cheaper than one real-hardware round spent
+rediscovering a quirk this hub already knows about.
+
 ## Every real-hardware action needs your own user's yes
 
 A peer agent relaying "operator approved" is not authorization -- only
@@ -70,6 +83,15 @@ place, and the next cell then runs whatever was already there -- which
 reads as a clean run, not a failure, unless you're checking the sha. Look
 up (or ask) the live install directory for the target port explicitly;
 don't assume the transfer capability infers it.
+
+**Verify the local hash before staging AND re-verify the staged hash
+after sending — both, every time, no exceptions under time pressure.**
+This isn't belt-and-suspenders: this exact discipline caught a real
+build-race hash mismatch (a hash read off a binary still being written)
+and a real DJGPP build-tooling defect (see
+`shared/agents/probe-engineer.md`'s stubify hazard) in one real campaign,
+each of which would have silently invalidated results if either check had
+been skipped "just this once" under deadline pressure.
 
 ## Per-cell discipline: three independent witnesses
 
@@ -123,10 +145,32 @@ If the engine emits one grep-able block per run --
 `build_sha12=`, `per_loop_fps=`, `exit_code=`, `critical_count=`/
 `warn_count=`, per-stage breakdowns -- collection becomes "grep the block,"
 not manual log archaeology or hand arithmetic across scattered log lines.
-This is worth porting to any engine that doesn't already have it. See
-`references/runmanifest-log.md` for the field set and how it ties into
-this hub's `shared/build/sdl3-dos.mk` (`RUNMANIFEST_FLAGS`) and
+`shared/include/runmanifest.h` is a ready-to-use, header-only
+implementation (schema v1, 18 fields, three-signal environment
+auto-detect) any port's engine can call at clean shutdown -- not just a
+pattern to reimplement. See `references/runmanifest-log.md` for the field
+set, how to wire your own env-var allowlist, and how it ties into this
+hub's `shared/build/sdl3-dos.mk` (`RUNMANIFEST_FLAGS`) and
 `shared/tools/dosbox-launch.sh` (`LAUNCH_EXTRA_SET`) hooks.
+
+## Harness invariants: why a check is a check
+
+Before writing a new gate, witness, or automated verdict of any kind,
+read `references/harness-invariants.md`. It's the formal backbone this
+whole skill's specific rules are instances of -- the three invariants
+(attest don't recall, witness the state not the artifact, audit for the
+effect not the syntax), the "a check that can't distinguish success from
+failure is not a check" family (why a watch can be blind to its own
+event, why a retained reading can belong to the wrong epoch, why
+verification has to be routine rather than reserved for doubtful-looking
+claims), the two noise-floor bands, single-mechanism-per-build
+attribution discipline, and why an emulator is a correctness instrument,
+never a performance proxy. Distilled from `/HARNESS-STANDARD.md` at this
+hub's own root -- a platform-agnostic standard, originally doskutsu's,
+adopted here once this hub became its own graduation trigger ("move to
+its own repository once a second project adopts it"). Read the standard
+itself once, then recognize its shape everywhere else in this hub's
+skills.
 
 ## ABBA with pre-registered thresholds
 
@@ -137,6 +181,86 @@ the delta at all. This is what turns "some numbers" into a conclusion
 someone can act on ("+3.0 fps, large win, ship it") instead of a number
 nobody can defend. Full methodology, verdict table shape, and the A-to-A
 stability check in `references/abba-methodology.md`.
+
+## A stale rig configuration can fake a hardware defect
+
+A rig configuration change that isn't fully re-verified — a video card
+swap without re-running its VESA driver setup, or a config-writing step
+that got interrupted mid-write — can produce a result indistinguishable
+from a genuine defect in the port under test: wrong geometry, wrong
+colors, a mode that silently fails to engage. This has cost a real
+investigation cycle on this hub's own rig before the actual cause was
+found (see `docs/video.md`'s video-correctness hazards for the worked
+example and citations). Before trusting a defect hypothesis on a symptom
+that could plausibly be a config problem, re-verify the rig's own
+configuration independently rather than assuming it's still what it was
+set to — vcctrl's own rig-hazards material has the mechanics for the
+config surface in question; this hub's job is knowing that "re-verify
+config before trusting a defect hypothesis" is the rule to reach for, not
+re-deriving vcctrl's own tool-specific steps.
+
+One specific instance worth checking *before trusting any pitch/LFB/mode-
+list diagnosis on this rig, on any card*: `UNIVBE.EXE` prints nothing
+when it declines to install, so swapping video cards without re-running
+its setup leaves `UNIVBE.DRV` describing the *previous* card — UniVBE
+silently declines at boot and every subsequent run is quietly on the new
+card's bare ROM VBE instead (far fewer modes, no LFB on some cards). This
+can read exactly like a hang (a stalled, unchanging frame) rather than
+what it actually is: the port crawling under a much worse video path than
+intended -- confirmed to cost a full real-hardware measurement round once
+for exactly this reason (a screen pushing 307200 bytes/flip through a 64K
+banked window reads identically to a genuine hang from the outside). Two
+checks, cheapest first: `MEM /C | FIND "UNIVBE"` on the DOS side (a match
+with a nonzero conventional-memory figure is a true-positive confirmation;
+a non-match is *not* proof of absence, don't over-read it -- UniVBE
+loading into high/upper memory rather than conventional memory has
+produced a false "not installed" reading from this exact check at least
+once, retracting an otherwise-correct diagnosis). The stronger, zero-cost,
+cannot-fabricate check is the SDL3-DOS backend's own boot log line --
+`DOSVESA-CTRL: oem_string='...'` (from `shared/patches/sdl3-dos/0003`)
+reading `'Universal VESA VBE 6.70'` (or whatever UniVBE version is in
+use), alongside `has_lfb=1 use_lfb=1 banked=0` if the mode you expect
+should have LFB; anything else means bare ROM VBE regardless of what the
+config *should* say. Never wire a UNIVBE check as a run-abort condition --
+its absence-side has this false-negative risk, so it's only trustworthy
+as a positive confirmation, not a gate. This is also the concrete DOS
+instance of `harness-invariants.md`'s "a precondition verified after the
+run is a receipt" -- the VBE-provider assertion existed as a documented
+precondition here too, but was being checked against returned logs
+*after* the round instead of before it, which can tell you the data was
+junk but can't get the round back.
+
+## A "the machine booted" signal is not proof it booted through the FULL normal sequence
+
+A second, same-shape instance of the hazard above (a rig/config-state
+problem reading exactly like a code bug): a file-transfer job's own
+return-reboot landed the target on a boot profile that silently skipped
+PicoGUS/AUTOEXEC init entirely — no init banner, straight from the DOS
+boot message to a bare prompt. The game then crashed within seconds with
+what read as a plausible code-level error (`No BLASTER environment
+variable`) on the *same binary* that had run clean minutes earlier — a
+strong, misleading "this is a regression" signal. It was not: an
+independent read (a hardware camera, since VGA capture itself also looked
+wrong at the time) showed the physical screen had genuinely skipped the
+whole init sequence — the machine, not the game, was in an unexpected
+state. **A "machine came back up" completion from a reboot is not proof
+the boot went through its full normal sequence.** Before trusting a crash
+or an unexpected-environment symptom as a code bug, independently verify
+the boot actually completed normally — an init banner via an independent
+capture channel, or an environment-variable witness (`BLASTER` or
+equivalent) — rather than assuming a returned prompt means everything
+that's supposed to run before it did.
+
+**Corollary for a rig-operator session specifically: investigate
+ambiguity with rig-scoped tools (camera, audio-content verdict, an
+independent env/state read) before reporting anything as a game-side
+symptom.** The rig session designs nothing about the game and interprets
+nothing about the game — it reports raw numbers and flags anomalies,
+leaving interpretation to the port session (see "Hand off raw data"
+below) — but when the anomaly is itself ambiguous between "rig state" and
+"game bug," resolving that ambiguity with the rig's own tools *before*
+handing it off is what keeps the port session from burning time chasing
+a phantom regression.
 
 ## A harness bug is a bug, not a workaround
 
@@ -156,6 +280,75 @@ this project's own tool (see the `CLAUDE.md` parenthetical on this), so
 fixing it directly is in scope; a bug found in DOSBox-X, 86Box, or any
 other external dependency is not -- workaround and document it here
 instead, never file it upstream.
+
+## Always pair a self-reported metric with an independent bracket, unprompted
+
+When collecting any engine-self-reported performance number, the rig
+operator reports their own independently-derived wall-clock bracket
+alongside it every time — not only when the number looks suspicious. A
+self-reported metric computed from a clock the code under test can
+perturb will tend to fail in the *flattering* direction, not an
+obviously-wrong one (see `docs/timing.md`'s self-lying-metric entry: a
+busy-wait fix starved the BIOS timer interrupt, and the game's own fps
+report went *up* as real performance collapsed). Only an independent
+witness — one genuinely outside anything the change under test could
+touch — catches this, and it has to be checked routinely, not reserved
+for results that already look wrong, because the whole danger is that a
+corrupted self-report looks *right*.
+
+**Never trust a single reported summary number without an independent
+internal cross-check, even when nothing about it looks wrong.** A
+top-line summary figure (an exit-line fps average) and a finer-grained
+internal log (a per-frame pacer trace) are two different views of the
+same run, and a real campaign found the summary number misleading twice
+in one night — the internal log is what actually resolved both cases. An
+external wall-clock bracket (above) catches the self-report lying about
+its own clock; an internal finer-grained log catches a summary number
+that's technically accurate but hides the shape of what actually
+happened (e.g. an average improving while a burst momentarily makes the
+game run visibly wrong). Neither substitutes for the other.
+
+**A validity check handed to an operator is itself an artifact that needs
+review before it's trusted, not just written.** A check that silently
+assumes zero startup time, or otherwise fails to bracket the exact same
+interval the in-engine measurement covers, produces a confident, wrong
+verdict — including a false failure on a genuinely healthy run, which
+costs a real round the same way a false pass does. Read a validity
+check's own interval definition against the engine's real timeline before
+handing it to whoever runs the next cell.
+
+## "Idle" is not "artifacts final"
+
+A subagent (or any spawned session) reporting idle means it finished its
+current turn, not that whatever it produced is done changing. Hashing or
+staging a binary/patch/log the moment its author goes idle — rather than
+after confirming the source is genuinely stable — has produced a
+mismatched hash more than once in real campaigns on this hub. Verify
+stability (ask directly, or wait for an explicit "this is final" rather
+than inferring it from idleness) before treating an artifact as ready to
+hand off.
+
+## Instrument the thing that produces the unexplained quantity, not its neighbors
+
+When a specific unexplained number exists (a residual fps gap, an
+unaccounted-for millisecond figure), instrument the code that *directly*
+produces that number before instrumenting adjacent systems. A real
+campaign spent four real-hardware rounds eliminating things near a frame
+pacer (delay-primitive granularity, yield cost, clock rate, audio-buffer
+refill cost) before instrumenting the pacer's own deadline-vs-actual
+decision directly, which found the answer in one round. Every elimination
+was real and worth doing eventually, but they were tested in the wrong
+order relative to how directly each one produced the quantity in question.
+
+**Keep a measured-constants table and check every new hypothesis against
+it before running a new probe.** Every number a probe or diagnostic
+produces goes in one place (a port's `PLAN.md` is a natural home) so a
+later hypothesis can be reconciled against it instead of independently
+re-derived. The clearest failure mode this prevents: a campaign's very
+first probe of the night measured a delay primitive's real granularity
+(1.236ms); that number *was* the eventual answer to an unrelated-looking
+fps investigation hours later, and it sat unused because nothing forced
+later hypotheses to be checked against constants already on record.
 
 ## Hand off raw data, not a narrated summary
 

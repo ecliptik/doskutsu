@@ -118,6 +118,8 @@ djgpp-check:
 	@if ! command -v $(CC) >/dev/null 2>&1; then \
 	    echo "error: $(CC) not found on PATH." >&2; \
 	    echo "       Tried $(DJGPP_BIN)" >&2; \
+	    echo "       No DJGPP toolchain installed? See PORTING.md's" >&2; \
+	    echo "       'Prerequisites' section for how to build one." >&2; \
 	    exit 1; \
 	fi
 	@$(CC) --version | head -n1
@@ -127,11 +129,14 @@ djgpp-check:
 #
 # Uses $(HUB_DIR)/shared/scripts/{fetch-sources.sh,apply-patches.sh,
 # verify-patches-applied.sh}, driven by this port's own vendor/sources.manifest
-# and patches/ directory. scripts/new-port.sh sets patches/SDL and
-# patches/SDL_mixer up as symlinks into $(HUB_DIR)/shared/patches/sdl3-dos/
-# and shared/patches/sdl3-mixer/, so apply-patches.sh (which only knows
-# about this port's own patches/<name>/) picks up the shared series with no
-# special-casing. patches/<engine>/ is a real directory this port owns.
+# and patches/ directory. scripts/new-port.sh seeds patches/SDL and
+# patches/SDL_mixer as this port's own real, vendored files (a one-time
+# copy from the hub's shared/patches/sdl3-dos/ and shared/patches/sdl3-mixer/
+# reference series at scaffold time, not a symlink into $(HUB_DIR)/ -- see
+# docs/patch-conventions.md's "Patches are vendored per-port, not shared").
+# apply-patches.sh only knows about this port's own patches/<name>/, so it
+# needs no special-casing either way. patches/<engine>/ is a real directory
+# this port owns, same as it always was.
 
 .PHONY: sources patches verify-patches-applied
 sources:
@@ -143,10 +148,43 @@ patches:
 verify-patches-applied:
 	@$(HUB_DIR)/shared/scripts/verify-patches-applied.sh
 
+# Rooted at this port's own vendored patches/ (real files since the
+# per-port-vendoring migration -- see the comment above), NOT
+# $(HUB_DIR)/shared/patches/. Getting this wrong is a silent-stale-build
+# hazard, not just a wrong path: make short-circuits a target once its
+# prerequisites are unchanged, so if these pointed at the hub's reference
+# copy, adding a patch to this port's own patches/SDL/ would change what
+# actually gets built (verify-patches-applied.sh and apply-patches.sh both
+# root at this port's own patches/<name>/) without changing what `make`
+# thinks the build depends on -- libSDL3.a's recipe would never re-run.
 MANIFEST_FILE      := $(VENDOR_DIR)/sources.manifest
-SDL3_PATCHES       := $(wildcard $(HUB_DIR)/shared/patches/sdl3-dos/*.patch)
-SDL3_MIXER_PATCHES := $(wildcard $(HUB_DIR)/shared/patches/sdl3-mixer/*.patch)
+SDL3_PATCHES       := $(wildcard $(REPO_ROOT)/patches/SDL/*.patch)
+SDL3_MIXER_PATCHES := $(wildcard $(REPO_ROOT)/patches/SDL_mixer/*.patch)
 SDL3_IMAGE_PATCHES :=
+
+# Vendor-tree STATE stamps. The patch files above say what the tree SHOULD
+# contain; they do not change when the tree itself does. Rolling vendor/SDL
+# back one commit to build a control (without the newest patch), rolling it
+# forward again, or editing it by hand changed what cmake would compile but
+# not one prerequisite of libSDL3.a, so `make` rebuilt nothing and the
+# "control" came out as the real library with a different stamp -- caught
+# in dosags (2026-09-23) only because the control had to fail and did not.
+# Each stamp holds the vendor tree's HEAD sha plus a hash of its uncommitted
+# diff and status. Its rule runs on every make (FORCE), but the file is only
+# rewritten when that content changes, so its mtime -- what make compares --
+# moves exactly when the tree does. A tree that is not a git checkout gets a
+# constant stamp (no worse than before).
+VENDOR_STATE_DIR := $(BUILD_DIR)/vendor-state
+
+.PHONY: FORCE_VENDOR_STATE
+FORCE_VENDOR_STATE:
+
+$(VENDOR_STATE_DIR)/%.state: FORCE_VENDOR_STATE
+	@mkdir -p $(@D)
+	@{ git -C "$(VENDOR_DIR)/$*" rev-parse HEAD 2>/dev/null || echo "not-a-git-checkout"; \
+	   { git -C "$(VENDOR_DIR)/$*" diff HEAD; git -C "$(VENDOR_DIR)/$*" status --porcelain; } 2>/dev/null | sha256sum; } > $@.tmp
+	@if cmp -s $@.tmp $@; then rm -f $@.tmp; \
+	 else mv -f $@.tmp $@; echo "vendor/$* changed (HEAD $$(head -c 12 $@)) -> its library rebuilds"; fi
 
 # --- Stage 1: SDL3 ---------------------------------------------------------------
 
@@ -163,7 +201,7 @@ sdl3: verify-patches-applied $(SYSROOT)/lib/libSDL3.a
 # equivalent following that pattern.
 SDL_REVISION_PIN := SDL3-DOS+$(PORT_NAME)
 
-$(SYSROOT)/lib/libSDL3.a: $(SDL3_PATCHES) $(MANIFEST_FILE) | djgpp-check
+$(SYSROOT)/lib/libSDL3.a: $(SDL3_PATCHES) $(MANIFEST_FILE) $(VENDOR_STATE_DIR)/SDL.state | djgpp-check
 	@test -d "$(SDL3_SRC)" || (echo "error: $(SDL3_SRC) not present -- run make sources" >&2; exit 1)
 	@test -f "$(TOOLCHAIN_FILE)" || (echo "error: $(TOOLCHAIN_FILE) not found -- is this SDL checkout post-DOS-backend?" >&2; exit 1)
 	# SDL_TESTS=OFF -- skip SDL3's upstream test executables, which link
@@ -188,7 +226,7 @@ $(SYSROOT)/lib/libSDL3.a: $(SDL3_PATCHES) $(MANIFEST_FILE) | djgpp-check
 .PHONY: sdl3-mixer
 sdl3-mixer: verify-patches-applied $(SYSROOT)/lib/libSDL3_mixer.a
 
-$(SYSROOT)/lib/libSDL3_mixer.a: $(SYSROOT)/lib/libSDL3.a $(SDL3_MIXER_PATCHES)
+$(SYSROOT)/lib/libSDL3_mixer.a: $(SYSROOT)/lib/libSDL3.a $(SDL3_MIXER_PATCHES) $(VENDOR_STATE_DIR)/SDL_mixer.state
 	@test -d "$(MIXER_SRC)" || (echo "error: $(MIXER_SRC) not present -- run make sources" >&2; exit 1)
 	cmake -S $(MIXER_SRC) -B $(SDL3_MIXER_BUILD) $(CMAKE_COMMON) \
 	    -DSDLMIXER_VENDORED=ON \
@@ -220,7 +258,7 @@ $(SYSROOT)/lib/libSDL3_mixer.a: $(SYSROOT)/lib/libSDL3.a $(SDL3_MIXER_PATCHES)
 .PHONY: sdl3-image
 sdl3-image: verify-patches-applied $(SYSROOT)/lib/libSDL3_image.a
 
-$(SYSROOT)/lib/libSDL3_image.a: $(SYSROOT)/lib/libSDL3.a $(SDL3_IMAGE_PATCHES)
+$(SYSROOT)/lib/libSDL3_image.a: $(SYSROOT)/lib/libSDL3.a $(SDL3_IMAGE_PATCHES) $(VENDOR_STATE_DIR)/SDL_image.state
 	@test -d "$(IMAGE_SRC)" || (echo "error: $(IMAGE_SRC) not present -- run make sources" >&2; exit 1)
 	cmake -S $(IMAGE_SRC) -B $(SDL3_IMAGE_BUILD) $(CMAKE_COMMON) \
 	    -DSDLIMAGE_VENDORED=ON \
