@@ -5,7 +5,11 @@ the SDL3 DOS backend proven by doskutsu (Cave Story on DOS). It is not a
 monolithic source tree — it tracks port status, hosts the reusable DOS
 platform layer, and documents the shared porting strategy. Each port
 (doskutsu, and future ports) lives in its **own separate git repository**
-and consumes this repo's `shared/` directory via a git submodule.
+and consumes this repo's `shared/` directory as a git subtree at
+`.sdl-dos-ports/` (a port scaffolded before 2026-08-31 may still use a
+git submodule at the same path instead -- both are valid, existing ports
+aren't forced to migrate; see `scripts/new-port.sh`'s own header comment
+for why subtree is the current default and how the two compare).
 
 Read `plans/SDL_DOS_PORTING_PROGRAM.md` for the full original porting
 program rationale before making structural changes here. `plans/` is
@@ -18,7 +22,16 @@ gitignored — it holds planning inputs, not published documentation.
   Claude Code skill templates),
   `docs/` (architecture and process documentation), `templates/` (scaffolds
   for a new port repo), `gallery/` (screenshots/perf/features showcase per
-  port), `ports.yaml` (the candidate backlog + status tracker).
+  port), `ports.yaml` (the candidate backlog + status tracker),
+  `.claude-plugin/` + `skills/` (this repo doubling as a real Claude Code
+  plugin, name `sdldos`, for colon-namespaced `/sdldos:review` etc. --
+  `skills/port` is the hub-only port-bootstrap skill, every other entry
+  is a symlink back into `shared/skills/`, not a second copy; the hub's
+  own `.claude/settings.json` enables the plugin for anyone who opens
+  this repo, `claude --plugin-dir .` loads the working tree instead
+  when editing a skill, and a change to any skill must bump `version` in
+  `.claude-plugin/plugin.json` or installed copies never see it; see
+  `shared/skills/README.md`).
 - Not here: actual game source, vendored game engines, game assets, or a
   specific port's build output. Those belong in that port's own repo.
 
@@ -28,7 +41,8 @@ gitignored — it holds planning inputs, not published documentation.
    one following the existing schema — never guess an upstream URL; locate
    and pin the canonical upstream repo and revision first.
 2. Run `scripts/new-port.sh <name>` to scaffold the new port's own repo from
-   `templates/`, wired to this repo as a `shared/` submodule.
+   `templates/`, wired to this repo as a `shared/` subtree at
+   `.sdl-dos-ports/`.
 3. Flip that candidate's `dos_status` in `ports.yaml` to `RESEARCH` and set
    `port_repo_url` once the new repo exists, in a commit here.
 4. Follow the standard slice order for a new port: compile → video → input
@@ -39,8 +53,10 @@ gitignored — it holds planning inputs, not published documentation.
 
 ## Rules for changes to `shared/`
 
-`shared/` is consumed by every port repo via submodule pin, so changes here
-ripple everywhere once a port bumps its pin. Because of that:
+`shared/` is consumed by every port repo via a pinned subtree (or, for a
+port scaffolded before 2026-08-31, a submodule -- same pinning concept,
+different mechanism), so changes here ripple everywhere once a port
+bumps its pin. Because of that:
 
 1. **Nothing game-specific.** If a change only makes sense for one game's
    engine, it belongs in that port's own repo, not here.
@@ -114,3 +130,12 @@ and across the hardware matrix in `HARDWARE.md`.
 - When working inside `shared/`, ask "would every port want this?" before
   adding it — if the answer is "just this one," it belongs in that port's
   own repo instead.
+- A multi-session real-hardware campaign runs as a self-driving loop: a
+  dated plan of record in the port's `PLAN.md` (gates, KPI definitions,
+  operator decisions, scoped standing authorization, work order), one
+  coordinator session that verifies and owns this hub, one long-lived
+  named worker subagent that owns the port repo and drives the target
+  machine, dispatch briefs with stop conditions decided in advance, and
+  durable findings folded back into `docs/`/`HARDWARE.md` as they land.
+  The procedure is `shared/skills/benchmark/references/self-driving-loop.md`
+  (`/sdldos:benchmark`); the skeleton is in `templates/PORT-PLAN.md`.
