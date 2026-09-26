@@ -47,7 +47,7 @@ obligates us to make the corresponding source available. It is:
 
 | Forge | Role | Repo | Auth |
 |---|---|---|---|
-| Forgejo (`forgejo.ecliptik.com`) | primary git remote (`origin`); mirrors to GitHub; no releases published here | `ecliptik/doskutsu` | ssh (existing `origin`) |
+| Forgejo (private, tailnet-only) | primary git remote (`origin`); mirrors to GitHub; no releases published here | `ecliptik/doskutsu` | ssh (existing `origin`) |
 | GitHub (`github.com`) | public face: mirror of `main` + tags, **the only release publish target** | `ecliptik/doskutsu` | `gh auth login` |
 
 Tags reach GitHub through the Forgejo mirror. Optionally add a direct `github`

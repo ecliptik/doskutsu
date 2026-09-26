@@ -173,7 +173,7 @@ Pixel released the 2004 `Doukutsu.exe` as freeware with redistribution permitted
 
 ### Sibling projects (documentation inspiration)
 
-- **vellm** (DOS port pattern): https://forgejo.ecliptik.com/ecliptik/vellm -- MIT
+- **vellm** (DOS port pattern): https://github.com/ecliptik/vellm -- MIT
 - **Geomys** (doc style, team structure): https://codeberg.org/ecliptik/geomys -- ISC
 - **Flynn** (doc style, team structure): https://codeberg.org/ecliptik/flynn -- ISC
 
