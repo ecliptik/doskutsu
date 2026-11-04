@@ -132,9 +132,10 @@ static const uint8_t *program_to_patch(int program)
   }
 }
 
-/* MIDI note -> OPL3 (fnum, block), base table at block 4 (MidiBackendOpl3). */
+/* MIDI note -> OPL3 (fnum, block), base table at block 4 (MidiBackendOpl3):
+ * round(f * 2^16 / 49716) for C4..B4, C4 = 345 (261.6 Hz). */
 static const uint16_t base_fnum_table[12] = {
-  363, 385, 408, 432, 458, 485, 514, 544, 577, 611, 647, 686 };
+  345, 365, 387, 410, 435, 460, 488, 517, 547, 580, 615, 651 };
 
 static void note_to_fnum_block(int note, uint16_t *out_fnum, uint8_t *out_block)
 {

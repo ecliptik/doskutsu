@@ -206,7 +206,7 @@ static const uint8_t PATCH_ORGAN[12] = {
 
 /* MIDI-note -> OPL3 (fnum, block), mirroring the engine's table + math. */
 static const uint16_t OPL3_BASE_FNUM[12] =
-  { 363, 385, 408, 432, 458, 485, 514, 544, 577, 611, 647, 686 };
+  { 345, 365, 387, 410, 435, 460, 488, 517, 547, 580, 615, 651 };
 
 static void opl3_note_to_fnum_block(int note, uint16_t *out_fnum, uint8_t *out_block)
 {
