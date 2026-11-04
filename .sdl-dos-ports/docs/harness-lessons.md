@@ -52,6 +52,36 @@ path in the same binary ranged from 0.81x to 286x by code path. An
 emulated sound chip also "succeeded" a reset real hardware fails, so
 "9/9 smoke cells passed" meant 9/9 safe fallback branches.
 
+**The hole the gate counter could not hear** (2026-09-30). A patch that
+wrote a new sound's first mix chunk early passed its registered tests
+and a full ratchet, then left a ~46 ms zero-filled hole ~186 ms into
+every cold-started sound: the next top-up mixed one chunk past the data
+that had arrived. The SB played the zeros as ordinary ring data, so the
+gate's silent-IRQ counter stayed at 0; the mixer's own `underruns`
+counter equalled the prime count in every run and nobody gated it. A
+capture check on that binary passed too, because its gap test started
+at 0.12 s. It was caught by a lab session reading a counter that moved
+between binaries. Gate every counter a patch can move, not only the one
+the patch was written to improve; the ratchet now requires underruns 0.
+
+**A test that could not fail** (2026-09-30). The pre-registered test
+for the fix above ran the known-buggy build as a control arm, with a
+rule set before data: if the buggy arm scored the same as the others,
+the result was "PASS without power", not a pass. Twice the control
+matched (the stall never reached the bug path), and the third, forced
+arm reproduced the bug before the fix was believed. Run the known-bad
+build under the same test, and decide in advance what it means when it
+passes.
+
+**A semitone nobody measured** (2026-09-30). The shared OPL3 sink
+played every note ~89 cents sharp for weeks (an AdLib F-number table
+that starts at C#, indexed from C), through gates that scored timing
+and counters, never pitch. A capture scorer comparing the recording's
+spectrum with the song's render read +90 cents on OPL3 and -2 on a
+WaveBlaster capture of the same scene. Uniform transposition keeps music
+recognisable, so no listener flags it; measure against a render, with a
+second synth as the control.
+
 ## Before designing a cell
 
 **The bisect that checked out the wrong patch** (2026-09-18). A commit-
@@ -140,6 +170,29 @@ families were killed before anyone read the machine's `CONFIG.SYS`,
 which listed a resident disk cache hooking INT 13h that matched every
 observation; `BUFFERS=20` (10 KB) had already argued against a DOS-layer
 flush. The cache reconfigures while resident, so no reboot was needed.
+
+**The warm-up that moved the stall out of the window** (2026-09-26). An
+exact cache warm-up removed a first-play sound stall from a click tick
+in the lab, and its 37 ms landed in the room load. The fixture started
+directly in the room, so that load ran in the pre-loop, outside the
+whole-run window the gate reads: the counted entry tick did not move
+(577.9 vs 577.8 ms) and the gate figure would have risen with no cost
+shown. The lab reported it itself because the pre-registration had been
+told to say where the moved cost lands. A gain that works by moving
+cost is reported beside the cost, and a gate is read on a fixture where
+the cost stays inside the counted window.
+
+**Wall-clock clicks on a timeline the arm had moved** (2026-09-28). A
+killswitch pair for a faster screen fade cut the entry fade from 2274
+to 981 ms and raised the whole-run figure by 0.40. But the fixture's
+walk clicks were timed by wall clock, and the shorter fade put the ON
+cell's game 1.3 s ahead, so the same clicks landed on different game
+states: the cells played different sounds, and only the OFF cell loaded
+the largest clip. The fade itself came before the first click and
+stayed comparable; the whole-run figure did not. Any arm that changes
+timing can change what wall-clock input does, so a whole-run or
+silent-IRQ comparison between such arms needs input keyed to game
+ticks, or a metric taken before the first input.
 
 ## Instrument validity
 
@@ -328,6 +381,15 @@ reference, diffed clean, and the normalised copy was staged for push-
 back with 42 CRLF pairs gone. Caught only because a boot file is the one
 place line endings are not cosmetic. Re-staged at 1,349 bytes.
 
+**The waiter that waited on itself** (2026-09-26). A background waiter
+meant to start a profile run once another cell finished tested
+`! pgrep -f "<cell script> <tag>"`. The pattern also matched the
+waiter's own command line, so it slept forever after the cell ended and
+the run never happened; nobody noticed for hours because a waiter is
+silent by design. Wait on the exact PID (`kill -0 $pid`) or on a result
+file the job writes last, never on a pattern (the same class of bug as
+a pattern kill).
+
 ## Boot config, drives and hardware
 
 **`VOL D:` against an empty optical drive** (2026-09-21). A "read-only
@@ -372,6 +434,17 @@ it: recorded on every cell of a multi-day investigation, read on none.
 The same `HARDWARE.md` row had named it; the borrowing session had
 earlier instrumented the row's guard from a branch this port never
 executes and reported the mechanism falsified.
+
+**The config the engine never read** (2026-09-26). Two lab sessions
+staged an engine config as `C1X-ACSETUP.CFG` and similar, keeping the
+source basename; the engine reads only a file named exactly
+`ACSETUP.CFG`, so every cell ran on defaults. One lab chased a
+"sound bug" before the staging was found. The runners now
+refuse any config whose destination name is not the one the engine
+reads (and the reverse, the right source staged under another name)
+unless an explicit override flag is given. Stage configs by destination
+name, and make the runner refuse the wrong one rather than trusting the
+caller.
 
 **Committed before the cell reported** (2026-09-20). While a
 discriminating cell was on the hardware, a re-read of four earlier arms
