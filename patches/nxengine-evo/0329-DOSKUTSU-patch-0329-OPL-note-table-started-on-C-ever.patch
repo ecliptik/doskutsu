@@ -1,0 +1,80 @@
+From b66c889234bbd914bce056830de823d80791e995 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Wed, 4 Nov 2026 09:17:59 -0800
+Subject: [PATCH] [DOSKUTSU] patch 0329 -- OPL note table started on C#, every
+ note ~a semitone sharp
+
+The OPL2 (0235) and OPL3 (0103) MIDI backends turn a MIDI note into
+(fnum, block) with a 12-entry fnum table indexed from C, block 4 = C4.
+The table they carried (363, 385 ... 686) is the classic AdLib table, and
+that table starts on C#, not C. Indexed from C, every note came out one
+table step high: C4 got fnum 363 = 363 * 49716 / 2^16 = 275.4 Hz instead
+of 261.6 Hz, and every pitch class sat 88.7-91.1 cents sharp. All OPL
+music (AdLib/OPL2, OPL3, PicoGUS in AdLib mode) played about a semitone
+above the Organya/GUS/WaveBlaster renders of the same tracks.
+
+Replace the table with round(f * 2^16 / 49716) for C4..B4: 345, 365, 387,
+410, 435, 460, 488, 517, 547, 580, 615, 651. Every entry is within 1.92
+cents of equal temperament. The block arithmetic, the patch[11] transpose
+(0232) and the per-slot drum envelopes (0298) are unchanged; all fnums
+stay under 1024.
+
+The sdl-dos-ports hub found and fixed the same table in its
+shared/audio/opl3_sink.c (hub 8e6a9c9). doskutsu does not link that file,
+so the engine copies need their own fix.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/sound/MidiBackendOpl2.cpp |  9 ++++++---
+ src/sound/MidiBackendOpl3.cpp | 13 +++++++++----
+ 2 files changed, 15 insertions(+), 7 deletions(-)
+
+diff --git a/src/sound/MidiBackendOpl2.cpp b/src/sound/MidiBackendOpl2.cpp
+index d2fca0e..7a2a9a9 100644
+--- a/src/sound/MidiBackendOpl2.cpp
++++ b/src/sound/MidiBackendOpl2.cpp
+@@ -264,10 +264,13 @@ static const uint8_t *_program_to_patch(int program)
+   }
+ }
+ 
+-// Base F-num table at block=4 (octave reference), 12 semitones from C.
++// Base F-num table at block=4 (octave reference), 12 semitones from C:
++// fnum = round(freq * 2^16 / 49716) for C4 (345, 261.6 Hz) .. B4.
++// DOS-PORT: replaces the C#-based AdLib table that played ~a semitone sharp
++// (see MidiBackendOpl3.cpp).
+ static const uint16_t _base_fnum_table[12] = {
+-  363, 385, 408, 432, 458, 485,
+-  514, 544, 577, 611, 647, 686,
++  345, 365, 387, 410, 435, 460,
++  488, 517, 547, 580, 615, 651,
+ };
+ 
+ void MidiBackendOpl2::_midi_note_to_fnum_block(int note,
+diff --git a/src/sound/MidiBackendOpl3.cpp b/src/sound/MidiBackendOpl3.cpp
+index 729c826..b69a52a 100644
+--- a/src/sound/MidiBackendOpl3.cpp
++++ b/src/sound/MidiBackendOpl3.cpp
+@@ -594,11 +594,16 @@ static const uint8_t *_program_to_patch(int program)
+ // then derive (fnum, block) for any MIDI note via octave count.
+ 
+ // Base F-num table at block=4 (octave reference), 12 semitones starting
+-// from C. Computed: freq = 440 * 2^((midi_note - 69) / 12) where
+-// midi_note = 60 (C4) at block=4 yields fnum ~ 363.
++// from C: fnum = round(freq * 2^16 / 49716), freq = 440 * 2^((n - 69) / 12)
++// for n = 60 (C4) .. 71 (B4). C4 -> 345 (261.6 Hz). Every entry is within
++// 1.92 cents of equal temperament.
++//
++// DOS-PORT: the table this replaces (363, 385 ... 686) was the classic
++// AdLib table, which starts on C#, indexed here from C -- every OPL note
++// played ~89-91 cents (about a semitone) sharp.
+ static const uint16_t _base_fnum_table[12] = {
+-  363, 385, 408, 432, 458, 485,
+-  514, 544, 577, 611, 647, 686,
++  345, 365, 387, 410, 435, 460,
++  488, 517, 547, 580, 615, 651,
+ };
+ 
+ void MidiBackendOpl3::_midi_note_to_fnum_block(int note,
+-- 
+2.47.3
+
