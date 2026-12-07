@@ -48,7 +48,7 @@ numbers cannot be compared with round 1's.
 ## Lane instrumentation and log retrieval
 
 Three scripts, tracked here as the source of truth. The copies under `/tmp/`
-and `/home/claude/qa-v163-durable/` are deployment copies -- if they disagree
+and `$HOME/qa-v163-durable/` are deployment copies -- if they disagree
 with these, these win.
 
 | Script | What it does |
