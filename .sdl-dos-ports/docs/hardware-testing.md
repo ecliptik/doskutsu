@@ -294,7 +294,7 @@ third port:
   mirror went live the same day (confirmed via a direct `git ls-remote`
   against it matching Forgejo's `main` exactly) — link either, but
   Forgejo is where changes land first. **A second rewrite pass, same
-  day**, scrubbed a real LAN hostname (`jezebel` → `modernpc`, across
+  day**, scrubbed a real LAN hostname (renamed to `modernpc`, across
   the tree including two filenames) and the self-hosted forge's own
   hostname, and purged two files from history entirely (not just the
   tree): `tools/scan-history.sh`, an old `kvm-ro-share.jpg`. vcctrl's own

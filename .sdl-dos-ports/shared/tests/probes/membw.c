@@ -95,7 +95,7 @@ static FILE *g_log = NULL;
 static void open_log(void)
 {
     /* Write to current dir (operator runs from \DOSKUTSU\ on g2k; matches
-     * realhw's logback path /media/micheal/DOS/doskutsu/MEMBW.OUT). If that
+     * realhw's logback path /media/$USER/DOS/doskutsu/MEMBW.OUT). If that
      * fails (read-only mount edge case) fall back to CF root so we still
      * capture something. Stdout always works regardless. */
     g_log = fopen("MEMBW.OUT", "w");
