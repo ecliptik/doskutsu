@@ -95,7 +95,7 @@ static FILE *g_log = NULL;
 static void open_log(void)
 {
     /* Try cwd first (operator runs probe from \DOSKUTSU\ alongside the game
-     * binary -- logback collects MPUPROBE.LOG from /media/micheal/DOS/
+     * binary -- logback collects MPUPROBE.LOG from /media/$USER/DOS/
      * doskutsu/MPUPROBE.LOG via the realhw wrapper script). Fall back to
      * CF root if cwd is read-only or the dir doesn't exist. */
     g_log = fopen("MPUPROBE.LOG", "w");

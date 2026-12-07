@@ -10,15 +10,14 @@ itself. Each port lives in its own repository, wired to
 [`shared/`](shared/) via git subtree at `.sdl-dos-ports/` (or, for a port
 scaffolded before 2026-08-31, a submodule -- see `scripts/new-port.sh`).
 
-See [`CLAUDE.md`](CLAUDE.md) for the rules an AI agent (or contributor)
-should follow when working in this repo.
+This project is being built agentically using [Claude Code](https://claude.com/claude-code).
 
 ## Ports
 
 | Priority | Project | Upstream | License | Port repo | Status | Difficulty |
 |---:|---|---|---|---|---|---:|
 | 0 | doskutsu (Cave Story) | [nxengine/nxengine-evo](https://github.com/nxengine/nxengine-evo) | GPL-3.0 (verified) | [ecliptik/doskutsu](https://github.com/ecliptik/doskutsu) | RELEASE_READY — 14.6-32.2 fps | reference |
-| 1 | Adventure Game Studio | [adventuregamestudio/ags](https://github.com/adventuregamestudio/ags) | Artistic-2.0 (verified) | ecliptik/dosags (private) | PLAYABLE — 40Hz/40fps plan in progress on the 486DX2-66 | 5 |
+| 1 | Adventure Game Studio | [adventuregamestudio/ags](https://github.com/adventuregamestudio/ags) | Artistic-2.0 (verified) | [ecliptik/dosags](https://github.com/ecliptik/dosags) | PLAYABLE — [v0.1 released](https://github.com/ecliptik/dosags/releases/tag/v0.1); 40 ticks/s at 8/16/32-bit; MMD 99.9% at character select, 67.6% in play, on the 486DX2-66; main since v0.1: MMD in play 98.97 / 99.04% | 5 |
 | 2 | VVVVVV | [TerryCavanagh/VVVVVV](https://github.com/TerryCavanagh/VVVVVV) | unverified — see caution below | unclaimed | BACKLOG | 3 |
 | 3 | Meritous | TBD | unverified | unclaimed | BACKLOG | 2 |
 | 4 | OpenJazz | [OSSGames/GAME-SDL-openjazz](https://github.com/OSSGames/GAME-SDL-openjazz) | unverified | unclaimed | BACKLOG | 2-3 |

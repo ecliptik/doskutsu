@@ -79,6 +79,8 @@ struct gus_pcm_stream
   uint8_t *pending;             /* host-side fill buffer, chunk_bytes long */
   size_t   pending_len;         /* bytes written into pending so far */
   int      underruns;
+  bool     ended;               /* flush() called and nothing written since: end of data */
+  bool     idle;                /* the last half started has finished; nothing followed it */
 };
 
 static void gus_pcm_stream_start_half(gus_pcm_stream *s, int half)
@@ -96,6 +98,7 @@ static void gus_pcm_stream_start_half(gus_pcm_stream *s, int half)
   SDL_DOSGusStartVoice(s->voice, start, end, start, 0u);
   s->staged[half] = false;
   s->cur = half;
+  s->idle = false;
 }
 
 /* Uploads whatever is in the pending buffer into `half`'s FIXED address,
@@ -154,13 +157,26 @@ gus_pcm_stream *gus_pcm_stream_open(unsigned rate, unsigned channels, size_t chu
   if (!dma_hint || dma_hint[0] == '\0')
     SDL_SetHint("SDL_HINT_DOS_GUS_DMA_UPLOAD", "1");
 
+  /* Claim the GF1 voice FIRST, before any DRAM is allocated or the shared
+   * floor raised. The old order (DRAM, floor, then voice) meant an open
+   * that failed for lack of a voice -- the SFX partition is only 5 voices
+   * by default -- had already consumed 2 * chunk_bytes of DRAM and raised
+   * the floor for nothing, on every failed open. Every failure path below
+   * this point hands the voice back. */
+  voice = SDL_DOSGusAllocVoiceSfx();
+  if (voice < 0)
+    return NULL; /* reserved SFX partition exhausted; nothing allocated */
+
   /* Reserve the two fixed half-buffers up front, filled with 8-bit
    * unsigned PCM silence (0x80) -- this is the ONE time this stream's own
    * DRAM is allocated (SDL_DOSGusUploadSample); every later refill reuses
    * these same two addresses via SDL_DOSGusOverwriteSample. */
   silence = (uint8_t *)malloc(chunk_bytes);
   if (!silence)
+  {
+    SDL_DOSGusStopVoice(voice); /* release back to the pool */
     return NULL;
+  }
   memset(silence, 0x80, chunk_bytes);
   addr0 = SDL_DOSGusUploadSample(silence, (uint32_t)chunk_bytes, 0);
   addr1 = (addr0 != GUS_BAD_ADDR)
@@ -168,7 +184,13 @@ gus_pcm_stream *gus_pcm_stream_open(unsigned rate, unsigned channels, size_t chu
               : GUS_BAD_ADDR;
   free(silence);
   if (addr0 == GUS_BAD_ADDR || addr1 == GUS_BAD_ADDR)
-    return NULL; /* DRAM exhausted -- graceful degradation, no voice claimed yet */
+  {
+    /* DRAM exhausted -- graceful degradation. The voice goes back; if addr0
+     * succeeded and addr1 did not, addr0 stays allocated (no per-region
+     * free primitive exists -- see this module's own header). */
+    SDL_DOSGusStopVoice(voice);
+    return NULL;
+  }
 
   /* This stream's two half-buffers are a SESSION-LIFETIME allocation (see
    * this file's own header comment) -- raise the shared floor to protect
@@ -178,12 +200,6 @@ gus_pcm_stream *gus_pcm_stream_open(unsigned rate, unsigned channels, size_t chu
    * function can return success (i.e. before any caller could start
    * relying on addr0/addr1 staying valid). */
   gus_dram_floor_reserve(addr1 + (uint32_t)chunk_bytes);
-
-  voice = SDL_DOSGusAllocVoiceSfx();
-  if (voice < 0)
-    return NULL; /* reserved SFX partition exhausted; the two half-buffer
-                  * uploads above are not reclaimed (no per-region free
-                  * primitive exists -- see this module's own header) */
 
   s = (gus_pcm_stream *)calloc(1, sizeof(*s));
   if (!s)
@@ -222,7 +238,38 @@ size_t gus_pcm_stream_write(gus_pcm_stream *s, const void *data, size_t bytes)
   n = (bytes < room) ? bytes : room;
   memcpy(s->pending + s->pending_len, data, n);
   s->pending_len += n;
+  s->ended = false; /* more data: whatever flush() marked is no longer the end */
   return n;
+}
+
+void gus_pcm_stream_flush(gus_pcm_stream *s)
+{
+  if (!s)
+    return;
+  /* refill() only ever uploads a FULL chunk, so a partial tail would sit in
+   * `pending` forever: never heard, and never letting the stream drain. Pad
+   * it to a full chunk with 8-bit unsigned silence so the next pump stages
+   * it like any other chunk. Idempotent: a second call finds pending either
+   * full (already padded, not yet uploaded) or empty. */
+  if (s->pending_len > 0 && s->pending_len < s->chunk_bytes)
+  {
+    memset(s->pending + s->pending_len, 0x80, s->chunk_bytes - s->pending_len);
+    s->pending_len = s->chunk_bytes;
+  }
+  s->ended = true;
+}
+
+bool gus_pcm_stream_drained(const gus_pcm_stream *s)
+{
+  if (!s)
+    return true;
+  if (s->pending_len > 0 || s->staged[0] || s->staged[1])
+    return false;
+  /* Nothing left host-side or staged in DRAM: drained once the voice has
+   * nothing sounding -- either never started, or pump() saw the last
+   * started half finish. pump()'s own read of the voice is the signal, so a
+   * caller polling this never adds a second GF1 register read. */
+  return s->cur < 0 || s->idle;
 }
 
 size_t gus_pcm_stream_queued(const gus_pcm_stream *s)
@@ -259,6 +306,8 @@ void gus_pcm_stream_stop(gus_pcm_stream *s)
   s->staged[1]    = false;
   s->pending_len  = 0;
   s->active       = false;
+  s->ended        = false;
+  s->idle         = false;
 }
 
 void gus_pcm_stream_set_volume(gus_pcm_stream *s, float volume)
@@ -299,6 +348,15 @@ void gus_pcm_stream_pump(gus_pcm_stream *s)
       if (finished >= 0)
         gus_pcm_stream_refill(s, finished);
     }
+    else if (s->cur >= 0 && s->ended && s->pending_len == 0)
+    {
+      /* The caller flushed (end of data) and every byte has played: this
+       * is the stream draining, not a missed swap. Not an underrun -- the
+       * old code counted one on EVERY pump from here until the caller
+       * closed the stream, which a caller waiting for the tail to drain
+       * never did. */
+      s->idle = true;
+    }
     else if (s->cur >= 0)
     {
       /* The half that was playing finished and nothing else is staged to
@@ -308,6 +366,7 @@ void gus_pcm_stream_pump(gus_pcm_stream *s)
        * is deliberately left as-is so the NEXT pump() that finds `next`
        * staged resumes from exactly this same branch. */
       s->underruns++;
+      s->idle = true;
     }
     /* else: s->cur < 0 and nothing staged yet -- stream never started;
      * not an underrun, just not fed yet. */
@@ -333,7 +392,12 @@ void gus_pcm_stream_close(gus_pcm_stream *s)
 {
   if (!s)
     return;
-  if (s->cur >= 0)
+  /* Whenever a voice was allocated -- started or not. StopVoice is also
+   * what returns it to the SFX partition; the old `cur >= 0` test kept it
+   * busy forever for a stream closed before its first chunk ever played
+   * (every sub-chunk clip, before gus_pcm_stream_flush() existed), and five
+   * such closes exhausted the default 5-voice partition for the session. */
+  if (s->voice >= 0)
     SDL_DOSGusStopVoice(s->voice);
   free(s->pending);
   free(s);
