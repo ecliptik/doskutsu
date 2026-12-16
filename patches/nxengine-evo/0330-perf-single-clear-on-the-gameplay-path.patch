@@ -1,0 +1,144 @@
+From d7644d1088ef27796cc29d8fc17712d63489899b Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Wed, 16 Dec 2026 00:20:11 -0800
+Subject: [PATCH] perf patch 0330 -- single clear on the gameplay path
+ (byte-identical, default OFF)
+
+Why DOS needs this: on TD_GM_NORMAL_SPLIT every frame is cleared twice.
+Game::tick_render_submit clears unconditionally, then DrawScene's first
+action is its own clearScreen, with nothing drawn in between. On the
+486DX2-66 each clear costs ~1.9 ms (76,800 B at the measured ~41 MB/s
+write_seq floor), 3.8 ms of a ~49 ms steady frame spent on memset
+(docs/internal/MS-BUCKET-SWEEP.md sec.6.2).
+
+The upstream clear is elided only when DrawScene is certain to clear:
+dispatch is TD_GM_NORMAL_SPLIT, bg-skip is not latched, and the 0149
+redundant-clear skip does not fire. The decision is made once per frame
+and latched for DrawScene. On an elided frame DrawScene clears the whole
+box without the 0144 per-row LUT -- the LUT skips rows it expects the BG
+tile layer to overwrite, transparent tile pixels do not, and the upstream
+full clear is what currently blacks them. So the frame is byte-identical
+by construction: one full clear replaces one full clear plus one LUT
+clear.
+
+This is not slot 0156 (wave-60), which removed the upstream clear outright
+and shipped sprite trails on bg-skip frames that then had no clear at all.
+Here a frame with no DrawScene clear keeps the upstream one.
+
+Default OFF; SDL_HINT_DOS_SINGLE_CLEAR=1 opts in. Boot banner "single-clear
+lever ENABLED/DISABLED"; engagement witness "[single-clear n= elided=]"
+every 1000 gameplay frames.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/game.cpp | 75 +++++++++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 72 insertions(+), 3 deletions(-)
+
+diff --git a/src/game.cpp b/src/game.cpp
+index 5eb9295..ae4dca4 100644
+--- a/src/game.cpp
++++ b/src/game.cpp
+@@ -663,6 +663,50 @@ void Game::tick_state(void)
+ // stale true cannot leak into a frame whose dispatch never evaluated it.
+ static bool s_bg_skip_latched_this_frame = false;
+ 
++// DOS-PORT (patch 0330): single clear on the gameplay path.
++//
++// On TD_GM_NORMAL_SPLIT the framebuffer is cleared twice per frame: once
++// by the unconditional clearScreen below, then again by DrawScene, whose
++// first action is its own clearScreen. Nothing draws between the two.
++// On the 486DX2-66 each clear is ~1.9 ms (76,800 B at the ~41 MB/s
++// write_seq floor), so the first one is pure dead work whenever the second
++// is certain to run (docs/internal/MS-BUCKET-SWEEP.md sec.6.2).
++//
++// Gate, decided once per frame here and latched for DrawScene: elide the
++// upstream clear iff the dispatch is TD_GM_NORMAL_SPLIT AND DrawScene's
++// clear will run (bg-skip not latched AND the 0149 redundant-clear skip
++// does not fire). When elided, DrawScene clears WITHOUT the 0144 per-row
++// LUT, i.e. a full clear identical to the upstream one. That keeps the
++// frame byte-identical by construction: the LUT skips rows it expects the
++// BG tile layer to overwrite, but transparent tile pixels do not
++// overwrite, and today the upstream full clear is what blacks those rows.
++// One full clear replaces one full clear plus one LUT clear.
++//
++// Slot 0156 (wave-60) removed the upstream clear outright and shipped
++// sprite trails, because bg-skip then left skip frames with no clear at
++// all. This gate cannot do that: it only elides when DrawScene is certain
++// to clear the whole box this frame.
++//
++// Default OFF until measured on real hardware; SDL_HINT_DOS_SINGLE_CLEAR=1
++// opts in (strict "1" match, the project convention for opt-in levers).
++static bool s_upstream_clear_elided_this_frame = false;
++static unsigned long s_single_clear_frames = 0;
++static unsigned long s_single_clear_elided = 0;
++
++static bool _abl_single_clear()
++{
++  static const bool v = []() {
++    const char *e = std::getenv("SDL_HINT_DOS_SINGLE_CLEAR");
++    const bool on = e && e[0] == '1' && e[1] == 0;
++    LOG_INFO("single-clear lever {} -- gameplay frames clear once, not twice "
++             "(SDL_HINT_DOS_SINGLE_CLEAR=1 opts in, default OFF; patch 0330). "
++             "Engagement witness is the [single-clear n=.. elided=..] line.",
++             on ? "ENABLED (opt-in)" : "DISABLED (default)");
++    return on;
++  }();
++  return v;
++}
++
+ void Game::tick_render_submit(void)
+ {
+   // DOS-PORT (patch 0304): the render half of the same bracket -- see
+@@ -710,9 +754,27 @@ void Game::tick_render_submit(void)
+       (_tick_dispatch == TD_GM_NORMAL_SPLIT)
+       && map_backdrop_should_skip_clear_and_draw();
+ 
++  // DOS-PORT (patch 0330): decide the single-clear elision -- see the block
++  // above tick_render_submit. Reset every frame so a stale true can never
++  // reach a DrawScene called from another dispatch.
++  s_upstream_clear_elided_this_frame = false;
++  if (_abl_single_clear() && _tick_dispatch == TD_GM_NORMAL_SPLIT)
++  {
++    ++s_single_clear_frames;
++    if (!s_bg_skip_latched_this_frame
++        && !(skip_redundant_clear_enabled() && map_clear_is_redundant()))
++    {
++      s_upstream_clear_elided_this_frame = true;
++      ++s_single_clear_elided;
++    }
++    if ((s_single_clear_frames % 1000) == 0)
++      LOG_INFO("[single-clear n={} elided={}]", s_single_clear_frames,
++               s_single_clear_elided);
++  }
++
+   {
+     NXE::Diag::ClearScreenTimer _cst;
+-    if (!s_bg_skip_latched_this_frame)
++    if (!s_bg_skip_latched_this_frame && !s_upstream_clear_elided_this_frame)
+       Renderer::getInstance()->clearScreen(BLACK);
+   }
+ 
+@@ -1217,11 +1279,18 @@ void DrawScene(void)
+     // (read in map.cpp _backdrop_diag_emit). Behavior is unchanged --
+     // same predicates, same short-circuit order; just split out so the
+     // result is observable. One int store, no cost when the diag is off.
+-    const bool _do_clear = !bg_skip_unchanged &&
+-        !(skip_redundant_clear_enabled() && map_clear_is_redundant());
++    // DOS-PORT (patch 0330): when tick_render_submit elided the upstream
++    // clear, it already established that this clear runs, so take its
++    // latched answer rather than re-evaluating -- and clear the whole box
++    // without the 0144 per-row LUT, exactly as the elided clear would have.
++    const bool _elided = s_upstream_clear_elided_this_frame;
++    const bool _do_clear = _elided || (!bg_skip_unchanged &&
++        !(skip_redundant_clear_enabled() && map_clear_is_redundant()));
+     g_backdrop_diag_clear_skipped = _do_clear ? 0 : 1;
+     if (_do_clear)
+     {
++      if (_elided)
++        map_mds_clear_lut_set_dispatch_eligible(false);
+       Renderer::getInstance()->clearScreen(BLACK);
+     }
+   }
+-- 
+2.47.3
+
