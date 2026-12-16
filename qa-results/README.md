@@ -62,6 +62,12 @@ part of why they are not comparable.
 | `2026-08-11-DX266-full` | 486DX2-66 | 22 | Same, on the 66 MHz part. |
 | `2026-08-11-DX250-full` | 486DX2-50 | 22 | Same, on the 50 MHz part. |
 
+### Other rounds
+
+| Dataset | CPU | Cells | What it covers |
+|---|---|---|---|
+| `2026-12-16-DX266-MACH64-FR1` | 486DX2-66 | 17 | Mach64 + PicoGUS SB, levers 0328/0330/0316 and 486 build flags. **Invalid by its own rule** (A spread 0.70 > 0.5); effects recorded, confirmation pending. |
+
 Each dataset directory has its own `README.md` with that round's table,
 hardware witnesses and caveats.
 
