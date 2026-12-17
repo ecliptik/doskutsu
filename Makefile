@@ -34,6 +34,10 @@
 
 REPO_ROOT    := $(abspath .)
 PORT_NAME    := doskutsu
+# libSDL3 tuned for the 486, the SDL3 half of the 486 build (the engine half
+# is patch 0332). Round FR3 on a real 486DX2-66 measured engine + SDL3 at
+# -march=i486 -mtune=i486 at +2.67 fps over the pentium-tuned build.
+SDL3_CPU_FLAGS := -march=i486 -mtune=i486
 include .sdl-dos-ports/shared/build/sdl3-dos.mk
 
 # --- doskutsu-specific dirs / vendor trees ------------------------------------
