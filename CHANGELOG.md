@@ -5,6 +5,53 @@ All notable changes to DOSKUTSU are documented here. Format follows [Keep a Chan
 Per-wave performance detail, measurement logs, and analysis live in the project's
 internal docs and git history; this file keeps the user-facing summary.
 
+## [1.8.0] - 2026-12-16
+
+Faster on 486-class machines. The game binary changes from 1.7.0; nothing
+outside rendering speed behaves differently. Both new defaults draw exactly
+the same pixels as before.
+
+### Changed
+
+- **Two rendering levers are now on by default.** The gameplay screen was
+  cleared twice per frame and is now cleared once (patch 0330), and fully
+  opaque 16x16 map tiles are copied as whole words instead of pixel by
+  pixel (patch 0316). Both were proven byte-identical before they were
+  measured. `SDL_HINT_DOS_SINGLE_CLEAR=0` or `SDL_HINT_DOS_TILE_DWORD_COPY=0`
+  turns either one back off.
+- **The game is now built for the 486.** The engine and SDL3 were compiled
+  with Pentium instruction scheduling (`-mtune=pentium`); they now use
+  `-march=i486 -mtune=i486`. The instruction set is unchanged, so every
+  machine that ran 1.7.0 runs 1.8.0.
+
+### Performance
+
+Measured on a real 486DX2-66 with an ATI Mach64 card in one session of
+paired blocks: four blocks, each running all three builds once, with the
+ship thresholds written down before any data was taken. Average frames per
+second over the same recorded input replay:
+
+| Build | fps | Gain |
+|---|---|---|
+| 1.7.0 defaults | 25.71 | |
+| + both levers | 28.54 | +2.83 (every block +2.67 or more) |
+| + 486 build (this release) | 31.21 | +2.67 more (every block +2.47 or more) |
+
+That is +5.5 fps, or +21%, over 1.7.0. These runs had the game's own
+diagnostic logging on, which costs some speed by itself (see below), so
+plain play should be at least this fast. The ranking of the three builds
+holds either way.
+
+### Known issues
+
+- **Short stutters mid-room on some machines.** The game's diagnostic log
+  writes each line straight through to the disk (on a CF card, a commit
+  can take 150-500 ms), and a few periodic log lines are written during
+  play. On the test machine this caused 9-20 pauses of 150 ms or more in
+  each 2.5-minute replay, 4-8 a minute, the longest 270-570 ms. A fix that holds log lines in memory
+  until a stage loads or the game exits is in progress and will ship as
+  its own release.
+
 ## [1.7.0] - 2026-08-26
 
 Mach64 compatibility-card performance. The game binary changes from 1.6.5;
