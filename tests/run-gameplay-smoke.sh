@@ -527,6 +527,9 @@ BANNER_REGEX=(
   "DOSVESA-FORCEMODE: (hint unset -> filter inactive|requested id=0x[0-9A-Fa-f]+ (FOUND|NOT enumerated))"
   "Renderer::initVideo: BG blank-tile skip lever (ENABLED \(default\)|DISABLED \(killswitch\))"
   "single-clear lever (ENABLED \\(default\\)|DISABLED \\(SDL_HINT_DOS_SINGLE_CLEAR=0\\)) -- gameplay frames clear once"
+  "dos_port_dbg: periodic lines (ON|OFF \\(untagged\\)) \\(SDL/0127"
+  "dos_port_dbg: buffered from here \\(SDL/0128\\)"
+  "log: buffered from here \\(patch 0333\\)"
 )
 BANNER_SEVERITY=(
   "forbidden"
@@ -691,6 +694,9 @@ BANNER_SEVERITY=(
   "required"
   "required"
   "required"
+  "required"
+  "optional"
+  "optional"
 )
 # BANNER_LABEL is parallel to BANNER_REGEX/BANNER_SEVERITY -- ALL THREE are 149 entries
 # each and MUST stay 1:1 (re-aligned in the v1.6.2 rc5 window: the GUS Campaign-3
@@ -865,6 +871,9 @@ BANNER_LABEL=(
   "patch SDL/0126 force-mode-id filter (SDL_HINT_DOS_FORCE_MODE_ID; REQUIRED -- one banner per process emitted UNCONDITIONALLY at DOSVESA_GetDisplayModes (video init, always reached before the title, same SDL-log channel as the SDL/0123 DACWIDTH required banner), so it fires on every run incl. the default smoke where the hint is UNSET -> the 'hint unset -> filter inactive' variant. Three variants: hint-unset (filter inactive, default smoke), requested-id FOUND (enumeration filtered to that one id, names the resulting WxH pick), or requested-id NOT-enumerated (loud fallback to the unfiltered list -- never an empty mode list). Forces the mode pick past SDL_GetClosestFullscreenDisplayMode's closest-aspect tie-break which excludes 640x400 on the Mach64 card ROM and hands UniVBE runs to 512x384; shared dependency of MACH64-30FPS-PLAN Phase 1 (force 0x0101 under UniVBE) and Phase 2 (force 0x0100). Filters the enumeration list only -- leaves closest-match/pin/LFB-decision/surface-lifecycle untouched. Embed witness = strings|grep DOSVESA-FORCEMODE. BANNER_REGEX idx 158.)"
   "0328 BG blank-tile skip lever (patch 0328; required -- one banner per process in Renderer::initVideo, narrating ENABLED (default) when SDL_HINT_DOS_BG_BLANK_SKIP is unset vs DISABLED (killswitch) when =0; the BG tile loop skips drawing fully-transparent (all-colorkey) tiles, a byte-identical no-op; fires deterministically at video init every boot so present in smoke; default is ON so ENABLED is the expected smoke verdict)"
   "0330 single-clear lever (patch 0330; required -- one banner per process, logged on the first tick_render_submit, so it fires on the title screen every boot; ENABLED (default) unless SDL_HINT_DOS_SINGLE_CLEAR=0 (default ON since patch 0331, round FR3). On gameplay frames where DrawScene is certain to clear, the upstream full clear is elided and DrawScene clears the whole box without the 0144 row LUT -- byte-identical by construction. Engagement witness: the ungated '[single-clear n=.. elided=..]' line every 1000 gameplay frames.)"
+  "SDL/0127 periodic-line gate (REQUIRED -- logged on the first periodic check, which every frame flush makes, in both states: ON when DOS_PORT_LOG_TAG is set or DOS_PORT_LOG_VERBOSE=1, OFF (untagged) otherwise)"
+  "SDL/0128 buffered backend log (optional -- logged once at the first stage-load flush point; absent under DOS_PORT_LOG_SYNC=1 or if no stage loads)"
+  "0333 buffered engine log (optional -- LOG_INFO at the first stage-load flush point, so only at INFO level (tagged or verbose); absent under DOS_PORT_LOG_SYNC=1)"
 )
 
 if [[ "$SKIP_GATE" == "1" ]]; then

@@ -1,0 +1,212 @@
+From f0909bc360e60e167a62fd28b601685d3c1b7785 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Wed, 16 Dec 2026 20:57:42 -0800
+Subject: [PATCH] perf patch 0333 -- buffered engine log during play, committed
+ at stage loads
+
+Why DOS needs this: patch 0036 commits every log line (fflush + fsync,
+INT 21h fn 68h) so DEBUG.LOG survives a hard reset. On a CF card one
+commit can stall a frame for 150-500 ms. Real-hardware rounds FR2/FR3
+(486DX2-66) found most mid-room frames over 150 ms right after a log
+write: 245 after a 100-flip audit burst, 62 after a single flip-probe
+line, and 3 after patch 0286's own hitch line.
+
+The LOG_* macro now calls djgpp_log_write(). Until the first flush point
+every line is committed and echoed to stderr, as before, so boot traces
+still survive a hard reset. djgpp_log_flush_point() is called at every
+stage load (map.cpp, after the "Entering stage" line, where the load
+already costs a pause); the first call switches to buffered mode, and
+each call commits the engine log and, through SDL patch 0128's
+dos_port_dbg_flush_point(), the SDL log. In buffered mode lines below
+WARN wait in a 128 KB stdio buffer and skip stderr; WARN and above commit
+at once, flushing what is buffered first, so order is kept. Exit commits
+via atexit, and RUNMANIFEST and the fault handlers already fflush the
+same FILE*. A hard reset mid-play loses lines since the last stage load.
+
+DOS_PORT_LOG_SYNC=1 keeps per-line commits for the whole run. Untagged
+play logs at WARN (patch 0148), so this mostly changes tagged runs;
+SDL patch 0127 removes the untagged periodic SDL lines.
+
+Banner (tagged runs, once): "log: buffered from here (patch 0333)".
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/Utils/Logger.cpp     | 71 ++++++++++++++++++++++++++++++++++++++++
+ src/Utils/Logger_djgpp.h | 34 +++++++++----------
+ src/map.cpp              |  5 +++
+ 3 files changed, 91 insertions(+), 19 deletions(-)
+
+diff --git a/src/Utils/Logger.cpp b/src/Utils/Logger.cpp
+index e212e8a..0c6c706 100644
+--- a/src/Utils/Logger.cpp
++++ b/src/Utils/Logger.cpp
+@@ -17,6 +17,9 @@
+ #  include <cstdlib>     // std::getenv
+ #  include <cerrno>      // errno / EEXIST
+ #  include <sys/stat.h>  // mkdir
++#  include <unistd.h>    // fsync (patch 0333)
++// DOS-PORT (patch 0333): SDL-side backend log flush point (SDL patch 0128).
++extern "C" void dos_port_dbg_flush_point(void);
+ #endif
+ 
+ namespace NXE
+@@ -32,6 +35,68 @@ namespace Logger
+   // (rare, but possible from static constructors elsewhere) still emit.
+   std::FILE *djgpp_log_fp    = nullptr;
+   int        djgpp_log_level = DJGPP_LOG_LEVEL_INFO;
++
++  // DOS-PORT (patch 0333): buffered log during play.
++  //
++  // Why: patch 0036 commits every line (fflush + fsync = INT 21h fn 68h) so
++  // a log survives a hard reset. On a CF card one commit can stall a frame
++  // for 150-500 ms. Real-hardware rounds FR2/FR3 (486DX2-66) found ~300 of
++  // ~370 frames over 150 ms sitting right after a log write, mid-room.
++  //
++  // Now: per-line commits until the first flush point (the first stage
++  // load), so boot traces still survive a hard reset; after it, lines below
++  // WARN wait in a 128 KB buffer committed at each stage load and at exit.
++  // WARN/ERROR/CRITICAL commit at once. The fault handlers in main.cpp
++  // fflush the same FILE*, so a fault mid-play still writes what is
++  // buffered. DOS_PORT_LOG_SYNC=1 keeps per-line commits for the whole run.
++  static const std::size_t DJGPP_LOG_BUFSZ = 128 * 1024;
++  static bool djgpp_log_buffered = false;
++  static int  djgpp_log_sync     = -1;
++
++  static void djgpp_log_commit()
++  {
++    if (djgpp_log_fp)
++    {
++      std::fflush(djgpp_log_fp);
++      ::fsync(::fileno(djgpp_log_fp));
++    }
++  }
++
++  void djgpp_log_write(int lvl, const char *data, std::size_t size)
++  {
++    const bool now = !djgpp_log_buffered || lvl >= DJGPP_LOG_LEVEL_WARN;
++    if (djgpp_log_fp)
++    {
++      std::fwrite(data, 1, size, djgpp_log_fp);
++      if (now)
++        djgpp_log_commit();
++    }
++    if (now)
++      std::fwrite(data, 1, size, stderr);
++  }
++
++  void djgpp_log_flush_point()
++  {
++    if (djgpp_log_sync < 0)
++    {
++      const char *e = std::getenv("DOS_PORT_LOG_SYNC");
++      djgpp_log_sync = (e && e[0] == '1' && e[1] == '\0') ? 1 : 0;
++    }
++    if (!djgpp_log_buffered && !djgpp_log_sync && djgpp_log_fp)
++    {
++      LOG_INFO("log: buffered from here (patch 0333) -- lines below WARN are "
++               "committed at stage loads and at exit; DOS_PORT_LOG_SYNC=1 "
++               "commits every line");
++      djgpp_log_buffered = true;
++    }
++    djgpp_log_commit();
++    dos_port_dbg_flush_point();
++  }
++
++  static void djgpp_log_atexit()
++  {
++    djgpp_log_commit();
++  }
+ #else
+   static const char *LOG_PATTERN = "%^[%H:%M:%S.%e] [%l] [%@ %!]: %v%$";
+   std::vector<spdlog::sink_ptr> sinks;
+@@ -75,6 +140,12 @@ namespace Logger
+     // only -- log noise stays visible even when the configured path can't
+     // be written.
+     djgpp_log_fp = std::fopen(logpath.c_str(), "w");
++    if (djgpp_log_fp)
++    {
++      // DOS-PORT (patch 0333): must precede the first write.
++      std::setvbuf(djgpp_log_fp, nullptr, _IOFBF, DJGPP_LOG_BUFSZ);
++      std::atexit(djgpp_log_atexit);
++    }
+     if (!djgpp_log_fp)
+     {
+       std::fprintf(stderr,
+diff --git a/src/Utils/Logger_djgpp.h b/src/Utils/Logger_djgpp.h
+index 137194f..f4a9dc8 100644
+--- a/src/Utils/Logger_djgpp.h
++++ b/src/Utils/Logger_djgpp.h
+@@ -66,6 +66,18 @@ extern std::FILE *djgpp_log_fp;
+ // before any formatting work. Defined in Logger.cpp; default = INFO.
+ extern int djgpp_log_level;
+ 
++// DOS-PORT (patch 0333): buffered log during play. Writes one formatted
++// line. Until the first flush point every line is committed (fflush +
++// fsync) and echoed to stderr, as before. After it, lines below WARN stay
++// in a 128 KB stdio buffer and skip stderr; WARN and above still commit at
++// once (flushing everything buffered before them, so order is kept).
++// DOS_PORT_LOG_SYNC=1 keeps per-line commits for the whole run.
++void djgpp_log_write(int lvl, const char *data, std::size_t size);
++
++// DOS-PORT (patch 0333): commit the engine and SDL logs now and, the first
++// time, switch to buffered mode. Called at every stage load and at exit.
++void djgpp_log_flush_point();
++
+ // Numeric level enums. Match spdlog::level::level_enum's ordering so the
+ // stub set_level() below interoperates with existing call sites that pass
+ // `spdlog::level::trace` etc.
+@@ -109,24 +121,8 @@ enum {
+                            _tm->tm_hour, _tm->tm_min, _tm->tm_sec);        \
+             fmt::format_to(std::back_inserter(_buf), ##__VA_ARGS__);        \
+             _buf.push_back('\n');                                           \
+-            if (::NXE::Utils::Logger::djgpp_log_fp)                         \
+-            {                                                               \
+-                std::fwrite(_buf.data(), 1, _buf.size(),                    \
+-                            ::NXE::Utils::Logger::djgpp_log_fp);            \
+-                std::fflush(::NXE::Utils::Logger::djgpp_log_fp);            \
+-                /* DOS-PORT: fflush only goes libc -> OS; DOS BUFFERS and  \
+-                 * the CF card's write cache still hold the bytes plus     \
+-                 * (critically) the directory entry that records the new   \
+-                 * file size. A hard reset on a wedged g2k drops both,     \
+-                 * leaving DEBUG.LOG as a 0-byte file even though the      \
+-                 * macro "succeeded." fsync forces DOS INT 21h fn 68h      \
+-                 * Commit-File which propagates data + metadata to media.  \
+-                 * Slow on CF (tens of ms) but during diagnostic phases    \
+-                 * crash-survivability beats throughput. */                \
+-                ::fsync(::fileno(                                           \
+-                    ::NXE::Utils::Logger::djgpp_log_fp));                   \
+-            }                                                               \
+-            std::fwrite(_buf.data(), 1, _buf.size(), stderr);               \
++            ::NXE::Utils::Logger::djgpp_log_write((_lvl), _buf.data(),      \
++                                                  _buf.size());             \
+         }                                                                   \
+     } while (0)
+ 
+@@ -160,7 +156,7 @@ namespace level
+ 
+ inline void set_pattern(const std::string &)        {}            // pattern hardcoded above
+ inline void set_level(level::level_enum lvl)        { ::NXE::Utils::Logger::djgpp_log_level = static_cast<int>(lvl); }
+-inline void flush_on(level::level_enum)             {}            // we fflush per-line above
++inline void flush_on(level::level_enum)             {}            // see djgpp_log_write (patch 0333)
+ } // namespace spdlog
+ 
+ #endif // _LOGGER_DJGPP_H
+diff --git a/src/map.cpp b/src/map.cpp
+index c11939f..53d0d52 100644
+--- a/src/map.cpp
++++ b/src/map.cpp
+@@ -1600,6 +1600,11 @@ bool load_stage(int stage_no)
+   int _lst_phases = 0;
+ 
+   LOG_INFO(" >> Entering stage {}: '{}'.", stage_no, stages[stage_no].stagename);
++#ifdef __DJGPP__
++  // DOS-PORT (patch 0333): commit the logs here, where the load already
++  // costs a pause, instead of line by line during play.
++  NXE::Utils::Logger::djgpp_log_flush_point();
++#endif
+   game.curmap = stage_no; // do it now so onspawn events will have it
+ 
+   const Uint64 _lst_t_sheets = _lst_active ? SDL_GetTicksNS() : 0;
+-- 
+2.47.3
+

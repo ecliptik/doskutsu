@@ -1,0 +1,256 @@
+From 87b77e53315acf52073ff242d52099f76793a677 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Wed, 16 Dec 2026 20:59:26 -0800
+Subject: [PATCH] perf patch 0334 -- in-RAM frame-time statistics in
+ RUNMANIFEST
+
+Why DOS needs this: patch 0286 discounts any frame over 150 ms to one
+tick, so per_loop_fps cannot see hitches, and the only per-frame view was
+log lines, which are disk writes that cause hitches themselves. Measuring
+stutter needs a witness that writes nothing during play.
+
+Every displayed frame's flip-to-flip time goes into a RAM histogram (2 ms
+bins to 500 ms, plus overflow), with the 16 longest frames kept with
+their flip, tick and stage. Counting starts at the first stage entry, and
+only gameplay frames (GM_NORMAL, not paused) are rated; title, menu and
+pause frames are only counted (fs_other_frames, fs_other_max_ms). A
+frame within 30 flips of a stage entry counts as a load frame (the load,
+the song start and the settle after it); every other frame is a room
+frame. Nothing is written until exit, when RUNMANIFEST gains
+framestats, fs_room_frames, fs_room_over150, fs_room_over300,
+fs_room_max_ms, fs_load_frames, fs_load_over150, fs_load_max_ms,
+fs_all_p50_ms, fs_all_p99_ms, fs_all_low1_fps, fs_hist_2ms and
+fs_worst_00..15.
+
+On when DOS_PORT_LOG_TAG is set or DOS_PORT_FRAMESTATS=1 (read once);
+otherwise each hook returns at its first test. The fs_room_* counters are
+what the stutter-fix proof round's pre-registered rule reads.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/main.cpp | 181 +++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 181 insertions(+)
+
+diff --git a/src/main.cpp b/src/main.cpp
+index ccfb2fc..d831828 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -291,6 +291,132 @@ static bool tas_ft_clamp_active()
+   return g_tas_ft_clamp_decided == 1;
+ }
+ 
++// DOS-PORT (patch 0334): in-RAM frame-time statistics, written once in
++// RUNMANIFEST at exit.
++//
++// Why: patch 0286 discounts frames over 150 ms so a stall costs one tick,
++// which makes per_loop_fps blind to hitches, and the only per-frame view was
++// log lines, which are themselves disk writes that cause hitches (patch 0333).
++// This records every displayed frame's flip-to-flip time in RAM and writes
++// nothing until exit, so measuring it cannot cause what it measures.
++//
++// Enabled when DOS_PORT_LOG_TAG is set or DOS_PORT_FRAMESTATS=1 (read once);
++// otherwise every hook returns at the first test. Counting starts at the
++// first stage entry, and only frames in gameplay (GM_NORMAL, not paused)
++// are rated; others are only counted (fs_other_*). A frame counts as a LOAD
++// frame when it falls within FS_LOAD_WINDOW flips of a stage entry (the
++// load, the song start and the settle after it); every other frame is a
++// ROOM frame. Histogram: 2 ms bins to 500 ms plus one overflow bin. Also
++// kept: the 16 longest frames with flip, tick, stage and load flag.
++#define FS_BIN_US       2000UL
++#define FS_NBINS        250     // 0..498 ms; bin FS_NBINS = >= 500 ms
++#define FS_WORST        16
++#define FS_LOAD_WINDOW  30UL    // flips after a stage entry counted as load
++struct _fs_worst_t {
++  unsigned long us;
++  unsigned long flip;
++  int           tick;
++  int           stage;
++  int           load;
++};
++static int           g_fs_enabled   = -1;  // -1 = not read yet
++static bool          g_fs_started   = false;
++static Uint64        g_fs_last_ns   = 0;
++static unsigned long g_fs_last_flip = 0;
++static unsigned long g_fs_load_until = 0;  // flip index ending the load window
++static int           g_fs_stage     = -1;
++static unsigned long g_fs_hist[FS_NBINS + 1];
++static unsigned long g_fs_room_n = 0, g_fs_load_n = 0;
++static unsigned long g_fs_room_150 = 0, g_fs_room_300 = 0, g_fs_room_max_us = 0;
++static unsigned long g_fs_load_150 = 0, g_fs_load_max_us = 0;
++static unsigned long g_fs_other_n = 0, g_fs_other_max_us = 0;
++static _fs_worst_t   g_fs_worst[FS_WORST];
++static int           g_fs_worst_n = 0;
++
++static bool _fs_enabled(void)
++{
++  if (g_fs_enabled < 0)
++  {
++    const char *tag = std::getenv("DOS_PORT_LOG_TAG");
++    const char *fs  = std::getenv("DOS_PORT_FRAMESTATS");
++    g_fs_enabled = ((tag && tag[0] != '\0') ||
++                    (fs && fs[0] == '1' && fs[1] == '\0')) ? 1 : 0;
++  }
++  return g_fs_enabled == 1;
++}
++
++// Called at every stage entry (gameloop() entry, next to patch 0295's
++// per-stage snapshot).
++static void _fs_stage_enter(int stage_no, unsigned long flip_now)
++{
++  if (!_fs_enabled()) return;
++  g_fs_stage      = stage_no;
++  g_fs_load_until = flip_now + FS_LOAD_WINDOW;
++  if (!g_fs_started)
++  {
++    g_fs_started   = true;
++    g_fs_last_ns   = SDL_GetTicksNS();
++    g_fs_last_flip = flip_now;
++  }
++}
++
++// Called after each flip site in the main loops. A call with no new flip
++// (flip-acceleration frameskip) is ignored.
++static void _fs_after_flip(void)
++{
++  if (!_fs_enabled() || !g_fs_started) return;
++  extern unsigned long g_flip_count;
++  const unsigned long flip = g_flip_count;
++  if (flip == g_fs_last_flip) return;
++  const Uint64 now = SDL_GetTicksNS();
++  const unsigned long us = (unsigned long)((now - g_fs_last_ns) / 1000ULL);
++  g_fs_last_ns   = now;
++  g_fs_last_flip = flip;
++
++  // Only gameplay frames are rated. Title, menus, inventory, cutscene
++  // modes and pause are counted apart (their loads are not play hitches).
++  if (game.mode != GM_NORMAL || game.paused)
++  {
++    ++g_fs_other_n;
++    if (us > g_fs_other_max_us) g_fs_other_max_us = us;
++    return;
++  }
++
++  const unsigned long bin = us / FS_BIN_US;
++  ++g_fs_hist[bin < FS_NBINS ? bin : FS_NBINS];
++  const int load = (flip <= g_fs_load_until) ? 1 : 0;
++  if (load)
++  {
++    ++g_fs_load_n;
++    if (us > 150000UL) ++g_fs_load_150;
++    if (us > g_fs_load_max_us) g_fs_load_max_us = us;
++  }
++  else
++  {
++    ++g_fs_room_n;
++    if (us > 150000UL) ++g_fs_room_150;
++    if (us > 300000UL) ++g_fs_room_300;
++    if (us > g_fs_room_max_us) g_fs_room_max_us = us;
++  }
++
++  // Keep the FS_WORST longest frames, longest first (insertion; cheap
++  // because almost every frame fails the first comparison).
++  if (g_fs_worst_n < FS_WORST || us > g_fs_worst[FS_WORST - 1].us)
++  {
++    int i = (g_fs_worst_n < FS_WORST) ? g_fs_worst_n++ : FS_WORST - 1;
++    while (i > 0 && g_fs_worst[i - 1].us < us)
++    {
++      g_fs_worst[i] = g_fs_worst[i - 1];
++      --i;
++    }
++    g_fs_worst[i].us    = us;
++    g_fs_worst[i].flip  = flip;
++    g_fs_worst[i].tick  = g_tick_count;
++    g_fs_worst[i].stage = g_fs_stage;
++    g_fs_worst[i].load  = load;
++  }
++}
++
+ // patch 0222: forward-decl of the depth-regulated audio pump (defined below at
+ // file scope alongside the TICKPUMP() macro). run_tick() sits ABOVE that
+ // definition but needs to feed the organya prerender ring at the title/menu
+@@ -418,6 +544,7 @@ static inline void run_tick()
+         frameskip = 256;
+       }
+     }
++    _fs_after_flip();  // patch 0334
+ 
+     memcpy(lastinputs, inputs, sizeof(lastinputs));
+   }
+@@ -1051,6 +1178,7 @@ static void run_tick_fixed(void)
+       frameskip = 256;
+     }
+   }
++  _fs_after_flip();  // patch 0334
+ 
+   {
+     // patch 0160 (SFX-stall instrumentation, part B-1): bracket the
+@@ -1741,6 +1869,58 @@ static void emit_run_manifest(void)
+                  i, g_perstage[i].stage_no, d_tick, d_flip,
+                  fps_x10 / 10UL, fps_x10 % 10UL);
+   }
++  // patch 0334: frame-time statistics (see _fs_after_flip). The room/load
++  // counters are exact. The percentiles come from the one shared histogram,
++  // so they cover ALL counted frames (hence "fs_all_"), at 2 ms resolution
++  // (bin upper edge); fs_all_low1_fps = 1000 / the 99th-percentile time.
++  if (_fs_enabled())
++  {
++    runmanifest_emit_kv_str(fp, "framestats", g_fs_started ? "on" : "no-stage");
++    runmanifest_emit_kv_int(fp, "fs_room_frames", (int)g_fs_room_n);
++    runmanifest_emit_kv_int(fp, "fs_room_over150", (int)g_fs_room_150);
++    runmanifest_emit_kv_int(fp, "fs_room_over300", (int)g_fs_room_300);
++    runmanifest_emit_kv_int(fp, "fs_room_max_ms", (int)(g_fs_room_max_us / 1000UL));
++    runmanifest_emit_kv_int(fp, "fs_load_frames", (int)g_fs_load_n);
++    runmanifest_emit_kv_int(fp, "fs_load_over150", (int)g_fs_load_150);
++    runmanifest_emit_kv_int(fp, "fs_load_max_ms", (int)(g_fs_load_max_us / 1000UL));
++    runmanifest_emit_kv_int(fp, "fs_other_frames", (int)g_fs_other_n);
++    runmanifest_emit_kv_int(fp, "fs_other_max_ms", (int)(g_fs_other_max_us / 1000UL));
++    const unsigned long total = g_fs_room_n + g_fs_load_n;
++    if (total > 0)
++    {
++      const unsigned long want50 = (total * 50UL + 99UL) / 100UL;
++      const unsigned long want99 = (total * 99UL + 99UL) / 100UL;
++      unsigned long cum = 0, p50 = 0, p99 = 0;
++      bool got50 = false, got99 = false;
++      for (int b = 0; b <= FS_NBINS; ++b)
++      {
++        cum += g_fs_hist[b];
++        const unsigned long edge_ms = (unsigned long)(b + 1) * (FS_BIN_US / 1000UL);
++        if (!got50 && cum >= want50) { p50 = edge_ms; got50 = true; }
++        if (!got99 && cum >= want99) { p99 = edge_ms; got99 = true; }
++      }
++      runmanifest_emit_kv_int(fp, "fs_all_p50_ms", (int)p50);
++      runmanifest_emit_kv_int(fp, "fs_all_p99_ms", (int)p99);
++      const unsigned long low1_x10 = (p99 > 0) ? (10000UL / p99) : 0UL;
++      std::fprintf(fp, "fs_all_low1_fps=%lu.%lu\n", low1_x10 / 10UL, low1_x10 % 10UL);
++    }
++    // Histogram: nonzero 2 ms bins as lower-edge-ms:count, one line.
++    std::fprintf(fp, "fs_hist_2ms=");
++    bool first = true;
++    for (int b = 0; b <= FS_NBINS; ++b)
++    {
++      if (!g_fs_hist[b]) continue;
++      std::fprintf(fp, "%s%lu:%lu", first ? "" : ",",
++                   (unsigned long)b * (FS_BIN_US / 1000UL), g_fs_hist[b]);
++      first = false;
++    }
++    std::fprintf(fp, "\n");
++    for (int i = 0; i < g_fs_worst_n; ++i)
++      std::fprintf(fp, "fs_worst_%02d=ms:%lu flip:%lu tick:%d stage:%d %s\n",
++                   i, g_fs_worst[i].us / 1000UL, g_fs_worst[i].flip,
++                   g_fs_worst[i].tick, g_fs_worst[i].stage,
++                   g_fs_worst[i].load ? "load" : "room");
++  }
+   std::fprintf(fp, "%s\n", RUNMANIFEST_END_MARKER);
+   std::fflush(fp);
+   ::fsync(::fileno(fp));
+@@ -1801,6 +1981,7 @@ void gameloop(void)
+   {
+     extern unsigned long g_flip_count;
+     _perstage_enter((int)game.curmap, g_flip_count, g_tick_count);
++    _fs_stage_enter((int)game.curmap, g_flip_count);  // patch 0334
+   }
+ 
+   int loop_iter = 0;
+-- 
+2.47.3
+

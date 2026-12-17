@@ -1,0 +1,141 @@
+From bda20f411471ebccd4c4240a565f22d96b91b3a5 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Wed, 16 Dec 2026 20:56:58 -0800
+Subject: [PATCH] dos: patch 0128 -- backend log buffered after the first flush
+ point
+
+Why DOS needs this: dos_port_dbg_log committed every line (fflush +
+fsync), and on a CF card one commit can stall a frame for 150-500 ms. The
+per-line commit exists so a boot or mode-set trace survives a hard reset
+(patch 0009); during play it turns every line into a possible hitch.
+
+Lines are committed per line until the first call to the new
+dos_port_dbg_flush_point(), which the engine makes at every stage load.
+From then on lines collect in a 64 KB stdio buffer that is committed at
+the next flush point and at exit (atexit). Boot traces keep their
+crash-survivability; a crash mid-play loses the lines since the last
+stage load. DOS_PORT_LOG_SYNC=1 keeps per-line commits for a whole run.
+
+Banner (once, at the switch): "dos_port_dbg: buffered from here".
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/video/dos/SDL_dosdbg.c | 58 ++++++++++++++++++++++++++++++++++++--
+ src/video/dos/SDL_dosdbg.h |  7 +++++
+ 2 files changed, 63 insertions(+), 2 deletions(-)
+
+diff --git a/src/video/dos/SDL_dosdbg.c b/src/video/dos/SDL_dosdbg.c
+index 40ffee676..4e2533e5b 100644
+--- a/src/video/dos/SDL_dosdbg.c
++++ b/src/video/dos/SDL_dosdbg.c
+@@ -25,6 +25,7 @@
+ #include "SDL_dosdbg.h"
+ 
+ #include <stdio.h>
++#include <stdlib.h>     // DOS-PORT patch SDL/0128: atexit()
+ #include <stdarg.h>
+ #include <unistd.h>
+ #include <sys/stat.h>   // DOSKUTSU patch SDL/0062: mkdir() for the LOGS/ subdir
+@@ -98,13 +99,64 @@ static const char *dos_port_dbg_resolve_path(void)
+     return g_dbg_log_path;
+ }
+ 
++// DOS-PORT patch SDL/0128: buffered mode once play starts.
++//
++// Every line used to be committed (fflush + fsync) as it was written. On a
++// CF card one commit can stall a frame for 150-500 ms, so lines written
++// during play caused visible hitches. Now the log is committed per line
++// only until the first flush point (the engine calls
++// dos_port_dbg_flush_point() at each stage load). From then on lines stay
++// in a 64 KB stdio buffer, which is committed at the next flush point and
++// at exit. So boot and mode-set traces still survive a hard reset, and
++// play writes nothing to disk between stage loads unless the buffer fills.
++//
++// DOS_PORT_LOG_SYNC=1 keeps committing every line for the whole run (for
++// hunting a hang mid-play). A crash mid-play loses the lines since the
++// last flush point otherwise.
++#define DOS_PORT_DBG_BUFSZ (64 * 1024)
++static int g_dbg_buffered = 0;   // 1 after the first flush point
++static int g_dbg_sync = -1;      // DOS_PORT_LOG_SYNC=1, read once
++
++static void dos_port_dbg_commit(void)
++{
++    if (g_dbg_log) {
++        fflush(g_dbg_log);
++        fsync(fileno(g_dbg_log));
++    }
++}
++
++static void dos_port_dbg_atexit(void)
++{
++    dos_port_dbg_commit();
++}
++
+ void dos_port_dbg_open(void)
+ {
+     if (!g_dbg_log) {
+         g_dbg_log = fopen(dos_port_dbg_resolve_path(), "wb");
++        if (g_dbg_log) {
++            // Must precede the first write; fully buffered, stdio-owned.
++            setvbuf(g_dbg_log, NULL, _IOFBF, DOS_PORT_DBG_BUFSZ);
++            atexit(dos_port_dbg_atexit);
++        }
+     }
+ }
+ 
++void dos_port_dbg_flush_point(void)
++{
++    if (g_dbg_sync < 0) {
++        const char *e = SDL_getenv("DOS_PORT_LOG_SYNC");
++        g_dbg_sync = (e && e[0] == '1' && e[1] == '\0') ? 1 : 0;
++    }
++    if (!g_dbg_buffered && !g_dbg_sync && g_dbg_log) {
++        dos_port_dbg_log("dos_port_dbg: buffered from here (SDL/0128): lines "
++                         "are committed at stage loads and at exit; "
++                         "DOS_PORT_LOG_SYNC=1 commits every line");
++        g_dbg_buffered = 1;
++    }
++    dos_port_dbg_commit();
++}
++
+ void dos_port_dbg_vlog(const char *fmt, va_list ap)
+ {
+     dos_port_dbg_open();
+@@ -117,8 +169,10 @@ void dos_port_dbg_vlog(const char *fmt, va_list ap)
+     if (len == 0 || fmt[len - 1] != '\n') {
+         fputc('\n', g_dbg_log);
+     }
+-    fflush(g_dbg_log);
+-    fsync(fileno(g_dbg_log));
++    if (!g_dbg_buffered) {
++        fflush(g_dbg_log);
++        fsync(fileno(g_dbg_log));
++    }
+ }
+ 
+ // DOS-PORT patch SDL/0127: periodic-line gate (see SDL_dosdbg.h). Same
+diff --git a/src/video/dos/SDL_dosdbg.h b/src/video/dos/SDL_dosdbg.h
+index 1755b41e1..1836fabee 100644
+--- a/src/video/dos/SDL_dosdbg.h
++++ b/src/video/dos/SDL_dosdbg.h
+@@ -66,10 +66,17 @@ extern void dos_port_dbg_vlog(const char *fmt, va_list ap);
+ // a frame for 150-500 ms.
+ extern int dos_port_dbg_periodic(void);
+ 
++// DOS-PORT patch SDL/0128: commit the log now. The first call also ends
++// per-line commits (unless DOS_PORT_LOG_SYNC=1): later lines are held in
++// a 64 KB buffer until the next flush point or exit. The engine calls this
++// at every stage load.
++extern void dos_port_dbg_flush_point(void);
++
+ #else
+ #define dos_port_dbg_open() ((void)0)
+ #define dos_port_dbg_log(...) ((void)0)
+ #define dos_port_dbg_periodic() 0
++#define dos_port_dbg_flush_point() ((void)0)
+ #endif // SDL_VIDEO_DRIVER_DOSVESA
+ 
+ #endif // SDL_dosdbg_h_
+-- 
+2.47.3
+

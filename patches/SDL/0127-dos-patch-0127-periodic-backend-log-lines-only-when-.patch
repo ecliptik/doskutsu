@@ -1,0 +1,154 @@
+From b76fb6bff223948fcd5010cfa6b55481e5d47d6f Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Wed, 16 Dec 2026 20:56:36 -0800
+Subject: [PATCH] dos: patch 0127 -- periodic backend log lines only when
+ tagged or verbose
+
+Why DOS needs this: every dos_port_dbg_log line is a committed write
+(fflush + fsync, INT 21h fn 68h), and on a CF card one commit can stall a
+frame for 150-500 ms. Seven sites write a line every 100 flushes during
+play (UpdateWindowFramebuffer lifecycle, FB-CALL, FB-VRAM readback,
+FB-NORMAL, the flush audit, fastpath-timing, audio rate-meas), and nothing
+gated them, so untagged play committed a burst of SDL lines every few
+seconds. In real-hardware rounds FR2/FR3 on a 486DX2-66, 245 of ~370
+frames over 150 ms came right after a log burst.
+
+dos_port_dbg_periodic() returns true when DOS_PORT_LOG_TAG is set or
+DOS_PORT_LOG_VERBOSE=1, the same rule the engine uses for its INFO level
+(nx 0148), and is read once. The seven sites now emit only then; their
+counters still reset as before. Boot, mode-set and event lines are
+unchanged. Banner: "dos_port_dbg: periodic lines ON|OFF (untagged)".
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/audio/dos/SDL_dosaudio_sb.c    |  2 +-
+ src/video/dos/SDL_dosdbg.c         | 18 ++++++++++++++++++
+ src/video/dos/SDL_dosdbg.h         |  8 ++++++++
+ src/video/dos/SDL_dosframebuffer.c | 12 ++++++------
+ 4 files changed, 33 insertions(+), 7 deletions(-)
+
+diff --git a/src/audio/dos/SDL_dosaudio_sb.c b/src/audio/dos/SDL_dosaudio_sb.c
+index 3383715dc..eabdaf253 100644
+--- a/src/audio/dos/SDL_dosaudio_sb.c
++++ b/src/audio/dos/SDL_dosaudio_sb.c
+@@ -3746,7 +3746,7 @@ static bool DOSSOUNDBLASTER_PlayDevice(SDL_AudioDevice *device, const Uint8 *buf
+             const int rm_irq_hz     = (rm_d_ns > 0)
+                 ? (int)(((Uint64)rm_d_irq * 1000000000ULL) / rm_d_ns) : 0;
+             const int rm_frame_rate = rm_irq_hz * (int)device->sample_frames;
+-            dos_port_dbg_log("audio: SDL/0073 rate-meas: irqs=%u "
++            if (dos_port_dbg_periodic()) dos_port_dbg_log("audio: SDL/0073 rate-meas: irqs=%u "
+                              "elapsed_ms=%u irq_hz=%d hw_frame_rate=%d",
+                              rm_d_irq, rm_ms, rm_irq_hz, rm_frame_rate);
+             s_rm_last_irq = rm_now_irq;
+diff --git a/src/video/dos/SDL_dosdbg.c b/src/video/dos/SDL_dosdbg.c
+index 86160dd9f..40ffee676 100644
+--- a/src/video/dos/SDL_dosdbg.c
++++ b/src/video/dos/SDL_dosdbg.c
+@@ -121,6 +121,24 @@ void dos_port_dbg_vlog(const char *fmt, va_list ap)
+     fsync(fileno(g_dbg_log));
+ }
+ 
++// DOS-PORT patch SDL/0127: periodic-line gate (see SDL_dosdbg.h). Same
++// rule as the engine's log level (nx patch 0148): tagged or verbose runs
++// keep every line; untagged play drops the periodic ones.
++int dos_port_dbg_periodic(void)
++{
++    static int cached = -1;
++    if (cached < 0) {
++        const char *tag = SDL_getenv("DOS_PORT_LOG_TAG");
++        const char *verbose = SDL_getenv("DOS_PORT_LOG_VERBOSE");
++        cached = ((tag && tag[0] != '\0') ||
++                  (verbose && verbose[0] == '1' && verbose[1] == '\0')) ? 1 : 0;
++        dos_port_dbg_log("dos_port_dbg: periodic lines %s (SDL/0127; "
++                         "DOS_PORT_LOG_TAG or DOS_PORT_LOG_VERBOSE=1 enables)",
++                         cached ? "ON" : "OFF (untagged)");
++    }
++    return cached;
++}
++
+ void dos_port_dbg_log(const char *fmt, ...)
+ {
+     va_list ap;
+diff --git a/src/video/dos/SDL_dosdbg.h b/src/video/dos/SDL_dosdbg.h
+index dcf7cdfaa..1755b41e1 100644
+--- a/src/video/dos/SDL_dosdbg.h
++++ b/src/video/dos/SDL_dosdbg.h
+@@ -59,9 +59,17 @@ extern void dos_port_dbg_log(const char *fmt, ...);
+ // Variadic-args version for forwarding from variadic macros.
+ extern void dos_port_dbg_vlog(const char *fmt, va_list ap);
+ 
++// DOS-PORT patch SDL/0127: true when periodic (every-N-flushes) diagnostic
++// lines should be written: DOS_PORT_LOG_TAG is set, or DOS_PORT_LOG_VERBOSE=1.
++// Read once. Untagged play writes no periodic lines, because each line is
++// a committed write to the log file and on a CF card one commit can stall
++// a frame for 150-500 ms.
++extern int dos_port_dbg_periodic(void);
++
+ #else
+ #define dos_port_dbg_open() ((void)0)
+ #define dos_port_dbg_log(...) ((void)0)
++#define dos_port_dbg_periodic() 0
+ #endif // SDL_VIDEO_DRIVER_DOSVESA
+ 
+ #endif // SDL_dosdbg_h_
+diff --git a/src/video/dos/SDL_dosframebuffer.c b/src/video/dos/SDL_dosframebuffer.c
+index 113da19cd..416820783 100644
+--- a/src/video/dos/SDL_dosframebuffer.c
++++ b/src/video/dos/SDL_dosframebuffer.c
+@@ -1417,7 +1417,7 @@ bool DOSVESA_UpdateWindowFramebuffer(SDL_VideoDevice *device, SDL_Window *window
+     {
+         static int lc_calls = 0;
+         ++lc_calls;
+-        if (lc_calls == 1 || (lc_calls % 100) == 0) {
++        if (dos_port_dbg_periodic() && (lc_calls == 1 || (lc_calls % 100) == 0)) {
+             DOS_PORT_LC_LOG("UpdateWindowFramebuffer #%d: window=%p direct_fb=%d "
+                             "vram_ptr=%p surface=%p lfb_surface=%p fb_size=%lu "
+                             "vram_w=%d vram_h=%d window->surface=%p window->surface_valid=%d",
+@@ -1531,7 +1531,7 @@ bool DOSVESA_UpdateWindowFramebuffer(SDL_VideoDevice *device, SDL_Window *window
+     }
+     {
+         bool guard = (fb_state.direct_fb && (fb_state.vram_ptr || fb_state.vram_phys));
+-        if (_dos_port_dbg_call_total == 1 || (_dos_port_dbg_call_total % 100) == 0) {
++        if (dos_port_dbg_periodic() && (_dos_port_dbg_call_total == 1 || (_dos_port_dbg_call_total % 100) == 0)) {
+             // Build the "src[0..15]= NN NN ..." trailer in one atomic line so
+             // it can't be split by another writer mid-fprintf.
+             if (fb_state.pixels) {
+@@ -1820,7 +1820,7 @@ bool DOSVESA_UpdateWindowFramebuffer(SDL_VideoDevice *device, SDL_Window *window
+         // nearptr LFB path, read directly from vram_ptr. If these differ
+         // from src[0..15] logged above, the write didn't land or landed
+         // somewhere wrong (bank-switch / address calc bug).
+-        if (_dos_port_dbg_call_total == 1 || (_dos_port_dbg_call_total % 100) == 0) {
++        if (dos_port_dbg_periodic() && (_dos_port_dbg_call_total == 1 || (_dos_port_dbg_call_total % 100) == 0)) {
+             Uint8 vram_first[16] = { 0 };
+             if (fb_state.use_dosmemput) {
+                 dosmemget(fb_state.vram_phys, 16, vram_first);
+@@ -1985,7 +1985,7 @@ bool DOSVESA_UpdateWindowFramebuffer(SDL_VideoDevice *device, SDL_Window *window
+             if (by_delta > _au_by_max) _au_by_max = by_delta;
+ 
+             if (_au_n >= 100) {
+-                dos_port_dbg_log(
++                if (dos_port_dbg_periodic()) dos_port_dbg_log(
+                     "WAVE16-FB-FLUSH-AUDIT @flush=%d: "
+                     "switches/flush avg=%lu.%02lu (min=%lu max=%lu) "
+                     "bytes/flush avg=%lu (min=%lu max=%lu) "
+@@ -2190,7 +2190,7 @@ bool DOSVESA_UpdateWindowFramebuffer(SDL_VideoDevice *device, SDL_Window *window
+         if (total_us < _tb_total_min_us) _tb_total_min_us = total_us;
+ 
+         if (_tb_n >= 100) {
+-            dos_port_dbg_log("fastpath-timing block @flush=%d: "
++            if (dos_port_dbg_periodic()) dos_port_dbg_log("fastpath-timing block @flush=%d: "
+                              "dpmi_ms_avg=%lu.%03lu (min=%lu.%03lu max=%lu.%03lu) "
+                              "copy_ms_avg=%lu.%03lu (min=%lu.%03lu max=%lu.%03lu) "
+                              "post_ms_avg=%lu.%03lu (min=%lu.%03lu max=%lu.%03lu) "
+@@ -2240,7 +2240,7 @@ bool DOSVESA_UpdateWindowFramebuffer(SDL_VideoDevice *device, SDL_Window *window
+     // ===================================================================
+ 
+     // DOSKUTSU diagnostic: log entry into the normal (non-fast) path.
+-    if (_dos_port_dbg_call_total == 1 || (_dos_port_dbg_call_total % 100) == 0) {
++    if (dos_port_dbg_periodic() && (_dos_port_dbg_call_total == 1 || (_dos_port_dbg_call_total % 100) == 0)) {
+         dos_port_dbg_log("DOSVESA-FB-NORMAL #%d: entered normal-path (fast-path guard failed)",
+                          _dos_port_dbg_call_total);
+     }
+-- 
+2.47.3
+
