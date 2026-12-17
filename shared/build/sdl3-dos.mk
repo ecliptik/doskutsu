@@ -22,6 +22,9 @@
 #   REPO_ROOT     the PORT repo's root (defaults to $(abspath .))
 #   HUB_DIR       path to the sdl-dos-ports submodule (defaults to .sdl-dos-ports)
 #   DJGPP_PREFIX  override to use a system DJGPP install instead of tools/djgpp
+#   SDL3_CPU_FLAGS  optional extra CPU flags for libSDL3 only, e.g.
+#                 "-march=i486 -mtune=i486"; empty (the default) keeps the
+#                 toolchain default. Mixer and image are not affected.
 
 PORT_NAME    ?= dos-port
 REPO_ROOT    ?= $(abspath .)
@@ -106,6 +109,21 @@ CMAKE_COMMON := \
     -DBUILD_SHARED_LIBS=OFF
 
 NPROC := $(shell nproc 2>/dev/null || echo 4)
+
+# --- SDL3 CPU flags (opt-in) ----------------------------------------------------
+#
+# A port tuned for one CPU class can set SDL3_CPU_FLAGS (before the include)
+# to compile libSDL3 with e.g. -march=i486 -mtune=i486. Measure it on real
+# hardware first: doskutsu's round FR3 (486DX2-66) is the case that added it.
+# The stamp file is rewritten only when the value changes, so changing the
+# flags rebuilds libSDL3.a and leaving them alone does not.
+SDL3_CPU_FLAGS ?=
+SDL3_FLAGS_STAMP := $(BUILD_DIR)/sdl3-cpu-flags.stamp
+
+.PHONY: sdl3-flags-force
+$(SDL3_FLAGS_STAMP): sdl3-flags-force
+	@mkdir -p $(@D)
+	@printf '%s\n' '$(strip $(SDL3_CPU_FLAGS))' | cmp -s - $@ || printf '%s\n' '$(strip $(SDL3_CPU_FLAGS))' > $@
 
 # --- Diagnostics ----------------------------------------------------------------
 
@@ -201,7 +219,7 @@ sdl3: verify-patches-applied $(SYSROOT)/lib/libSDL3.a
 # equivalent following that pattern.
 SDL_REVISION_PIN := SDL3-DOS+$(PORT_NAME)
 
-$(SYSROOT)/lib/libSDL3.a: $(SDL3_PATCHES) $(MANIFEST_FILE) $(VENDOR_STATE_DIR)/SDL.state | djgpp-check
+$(SYSROOT)/lib/libSDL3.a: $(SDL3_PATCHES) $(MANIFEST_FILE) $(VENDOR_STATE_DIR)/SDL.state $(SDL3_FLAGS_STAMP) | djgpp-check
 	@test -d "$(SDL3_SRC)" || (echo "error: $(SDL3_SRC) not present -- run make sources" >&2; exit 1)
 	@test -f "$(TOOLCHAIN_FILE)" || (echo "error: $(TOOLCHAIN_FILE) not found -- is this SDL checkout post-DOS-backend?" >&2; exit 1)
 	# SDL_TESTS=OFF -- skip SDL3's upstream test executables, which link
@@ -212,6 +230,8 @@ $(SYSROOT)/lib/libSDL3.a: $(SDL3_PATCHES) $(MANIFEST_FILE) $(VENDOR_STATE_DIR)/S
 	cmake -S $(SDL3_SRC) -B $(SDL3_BUILD) $(CMAKE_COMMON) \
 	    -DSDL_SHARED=OFF -DSDL_STATIC=ON \
 	    -DSDL_TESTS=OFF \
+	    -DCMAKE_C_FLAGS="$(strip $(NOSIMD_FLAGS) $(SDL3_CPU_FLAGS))" \
+	    -DCMAKE_CXX_FLAGS="$(strip $(NOSIMD_FLAGS) $(SDL3_CPU_FLAGS))" \
 	    -DSDL_REVISION="$(SDL_REVISION_PIN)"
 	cmake --build $(SDL3_BUILD) -j$(NPROC)
 	cmake --install $(SDL3_BUILD)
