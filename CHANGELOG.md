@@ -5,6 +5,59 @@ All notable changes to DOSKUTSU are documented here. Format follows [Keep a Chan
 Per-wave performance detail, measurement logs, and analysis live in the project's
 internal docs and git history; this file keeps the user-facing summary.
 
+## [1.8.1] - 2026-12-17
+
+Fixes the mid-room stutter listed as a known issue in 1.8.0, and makes
+plain play a little faster. Nothing else about the game changes.
+
+### Fixed
+
+- **Short stutters mid-room.** During play the game no longer writes to
+  the disk at all. Log lines are held in memory and written out when a
+  stage loads and when the game exits; warnings and errors are still
+  written at once, and every line is written straight through until the
+  first stage loads, so a crash at startup still leaves a full log. The
+  periodic rendering and audio log lines are now written only for a
+  tagged diagnostic run (`DOS_PORT_LOG_TAG`) or with
+  `DOS_PORT_LOG_VERBOSE=1`. `DOS_PORT_LOG_SYNC=1` brings back per-line
+  writes for debugging a hang.
+
+### Added
+
+- **Frame-time statistics in the run manifest.** A tagged run (or
+  `DOS_PORT_FRAMESTATS=1`) keeps a frame-time histogram in memory and
+  reports it once at exit: pauses over 150 and 300 ms, the longest frame,
+  percentiles and the 16 worst frames, with stage loads counted apart
+  from play.
+
+### Performance
+
+Measured on the same Gateway 2000 machine with a Pentium OverDrive 83 in
+place of the 486DX2-66, in one session of four blocks that ran every
+variant once, with the verdict thresholds written down before the run.
+Average frames per second over the same recorded input replay:
+
+| Variant | fps (four runs) | Mean |
+|---|---|---|
+| This release | 50.60 50.71 51.08 50.70 | 50.77 |
+| This release, per-line log writes (`DOS_PORT_LOG_SYNC=1`) | 48.17 48.27 48.12 48.30 | 48.22 |
+| This release, untagged, as for normal play | 51.00 | |
+
+The fix is worth +2.55 fps (every block +2.39 or more). Pauses of 150 ms
+or more during play:
+- With per-line writes: 9-18 per run, the longest 311-323 ms.
+- With this release: none in any run. The longest gameplay frame was
+  40-50 ms, and 39 ms in the untagged run.
+
+Stage loads themselves still take 0.5-0.7 s, as before.
+
+The same session also checked 1.8.0's choices on this faster CPU:
+- The two default-on rendering levers are worth +6.39 fps.
+- The 486 build is 2.35 fps faster than Pentium tuning.
+
+These numbers are not comparable with 1.8.0's DX2-66 figures, which were
+taken with the old per-line logging.
+
 ## [1.8.0] - 2026-12-16
 
 Faster on 486-class machines. The game binary changes from 1.7.0; nothing
