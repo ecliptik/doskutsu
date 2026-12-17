@@ -1,0 +1,90 @@
+From 709eba03382f7aa10a60eb1284554ed772d1910a Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Wed, 16 Dec 2026 20:32:46 -0800
+Subject: [PATCH] perf patch 0331 -- single clear (0330) and tile dword copy
+ (0316) on by default
+
+Why DOS needs this: both levers were built default OFF until a real-hardware
+measurement. Round FR3 (486DX2-66 + Mach64, pre-registered paired blocks,
+4 blocks of default / both levers / 486 build) measured both levers together
+at +2.83 fps over the shipped default (per-block +2.83 +3.03 +2.78 +2.67, all
+above the +1.0 ship threshold). Both are byte-identical by construction, so
+turning them on changes speed only.
+
+Only an exact "0" now disables each one (SDL_HINT_DOS_SINGLE_CLEAR=0,
+SDL_HINT_DOS_TILE_DWORD_COPY=0), the project convention for default-ON
+levers. Banners now read "ENABLED (default)" / "DISABLED (<hint>=0)".
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/game.cpp              | 13 ++++++++-----
+ src/graphics/Renderer.cpp | 10 ++++++----
+ 2 files changed, 14 insertions(+), 9 deletions(-)
+
+diff --git a/src/game.cpp b/src/game.cpp
+index ae4dca4..2f4adc5 100644
+--- a/src/game.cpp
++++ b/src/game.cpp
+@@ -687,8 +687,9 @@ static bool s_bg_skip_latched_this_frame = false;
+ // all. This gate cannot do that: it only elides when DrawScene is certain
+ // to clear the whole box this frame.
+ //
+-// Default OFF until measured on real hardware; SDL_HINT_DOS_SINGLE_CLEAR=1
+-// opts in (strict "1" match, the project convention for opt-in levers).
++// Default ON since patch 0331 (measured on real hardware, round FR3);
++// SDL_HINT_DOS_SINGLE_CLEAR=0 disables (strict "0" match, the project
++// convention for default-ON levers).
+ static bool s_upstream_clear_elided_this_frame = false;
+ static unsigned long s_single_clear_frames = 0;
+ static unsigned long s_single_clear_elided = 0;
+@@ -696,12 +697,14 @@ static unsigned long s_single_clear_elided = 0;
+ static bool _abl_single_clear()
+ {
+   static const bool v = []() {
++    // DOS-PORT (patch 0331): default ON after round FR3 (real 486DX2-66,
++    // pre-registered paired blocks). Only an exact "0" disables.
+     const char *e = std::getenv("SDL_HINT_DOS_SINGLE_CLEAR");
+-    const bool on = e && e[0] == '1' && e[1] == 0;
++    const bool on = !(e && e[0] == '0' && e[1] == 0);
+     LOG_INFO("single-clear lever {} -- gameplay frames clear once, not twice "
+-             "(SDL_HINT_DOS_SINGLE_CLEAR=1 opts in, default OFF; patch 0330). "
++             "(SDL_HINT_DOS_SINGLE_CLEAR=0 disables, default ON; patches 0330, 0331). "
+              "Engagement witness is the [single-clear n=.. elided=..] line.",
+-             on ? "ENABLED (opt-in)" : "DISABLED (default)");
++             on ? "ENABLED (default)" : "DISABLED (SDL_HINT_DOS_SINGLE_CLEAR=0)");
+     return on;
+   }();
+   return v;
+diff --git a/src/graphics/Renderer.cpp b/src/graphics/Renderer.cpp
+index 31ad1af..3269d0f 100644
+--- a/src/graphics/Renderer.cpp
++++ b/src/graphics/Renderer.cpp
+@@ -4658,11 +4658,12 @@ bool Renderer::initVideo()
+   }
+   // DOS-PORT (patch 0316): whole-tile dword-copy lever banner.
+   LOG_INFO("Renderer::initVideo: tile dword-copy lever {} -- whole-tile "
+-           "opaque dispatch (SDL_HINT_DOS_TILE_DWORD_COPY=1 opts in, "
+-           "default OFF; fully-opaque 16x16 tiles skip the per-pixel colorkey "
++           "opaque dispatch (SDL_HINT_DOS_TILE_DWORD_COPY=0 disables, "
++           "default ON; fully-opaque 16x16 tiles skip the per-pixel colorkey "
+            "compare and move as dwords). Engagement witness is the ungated "
+            "[tile-dword-copy n=100 engaged=.. fallback=..] line.",
+-           tile_dword_copy_enabled() ? "ENABLED (opt-in)" : "DISABLED (default)");
++           tile_dword_copy_enabled() ? "ENABLED (default)"
++                                     : "DISABLED (SDL_HINT_DOS_TILE_DWORD_COPY=0)");
+ 
+   // DOS-PORT (patch 0327): BG-tilemap tile-census instrumentation
+   // engagement banner -- always emitted (both states) so the smoke gate
+@@ -7390,7 +7391,8 @@ BlitSpanTable *build_blit_span_table(SDL_Surface *s, Uint8 colorkey)
+ // the name is retired.
+ bool tile_dword_copy_enabled()
+ {
+-  static const bool v = _strict_truthy_env("SDL_HINT_DOS_TILE_DWORD_COPY");
++  // DOS-PORT (patch 0331): default ON after round FR3; only "0" disables.
++  static const bool v = !_strict_falsy_env("SDL_HINT_DOS_TILE_DWORD_COPY");
+   return v;
+ }
+ 
+-- 
+2.47.3
+
