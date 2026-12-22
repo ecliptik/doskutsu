@@ -34,7 +34,8 @@
 #                teeth; not for CI.
 #
 # Exit: 0 = no re-decode / no new landmine; 1 = regression found;
-#       2 = usage error; 4 = dosbox-x failed to start; 5 = no DEBUG.LOG.
+#       2 = usage error; 4 = dosbox-x failed to start; 5 = no DEBUG.LOG;
+#       6 = the drive never reached gameplay, so nothing was checked.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -85,7 +86,13 @@ for _ in $(seq 1 10); do { xdotool search --name DOSBox windowactivate --sync 2>
 key()  { xdotool key --delay 80 "$1"; }
 hold() { xdotool keydown "$1"; sleep "$2"; xdotool keyup "$1"; }
 
-sleep 8                              # init -> title
+# A new build renders its whole music cache on the first boot, which takes
+# longer than this whole drive. Wait for the menu, as run-gameplay-smoke.sh does.
+for _ in $(seq 1 240); do
+  grep -qs 'menu slide-in fixed-timestep' "$STAGE/LOGS/DEBUG.LOG" "$STAGE/DEBUG.LOG" && break
+  sleep 1
+done
+sleep 7                              # menu eval -> intro -> title
 key z; sleep 4                       # New game
 key z; sleep 3; key z; sleep 3; key z; sleep 2   # push through intro -> playable
 for r in 1 2 3 4 5; do               # drive across cave transitions
@@ -118,6 +125,11 @@ matches_rule() {  # $1=op=TYPE  $2=BASENAME
 # All phase=gameplay ops, normalized "op=TYPE file=BASENAME".
 mapfile -t ALL_OPS < <(grep '\[io-audit\] phase=gameplay' "$LOG" \
   | sed -E 's/.*\[io-audit\] phase=gameplay (op=[a-zA-Z_]+) (file=[^ ]+).*/\1 \2/')
+
+# Without this, a drive that never left the title passed with 0 ops.
+mapfile -t STAGES < <(grep -o 'Entering stage [0-9]*' "$LOG" | awk '$3 != 0 && $3 != 72 {print $3}')
+echo "[io-gate] stages entered: ${STAGES[*]:-none}"
+(( ${#STAGES[@]} >= 2 )) || { echo "[io-gate] INVALID: the drive never got into the game, nothing was checked"; exit 6; }
 
 echo "[io-gate] config: IO_AUDIT=1 SKIP_SHEET_FLUSH=$([[ $REGRESS == 1 ]] && echo 0 || echo default-ON)"
 echo "[io-gate] phase=gameplay ops total: ${#ALL_OPS[@]}"
