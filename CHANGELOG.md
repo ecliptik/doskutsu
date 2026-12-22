@@ -13,6 +13,8 @@ internal docs and git history; this file keeps the user-facing summary.
   write-protected disk used to leave an empty `DOSKUTSU.CFG`, and SETUP
   then exited and lost your changes. The old file now stays, and SETUP
   returns to its menu so you can try again.
+  If the machine stops in the middle of a save, SETUP and the game both
+  still find the old settings.
 - **"Auto-detect best settings" asks before it replaces your settings.**
   It also resets keys, the joystick and the sound card.
 

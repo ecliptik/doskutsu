@@ -762,6 +762,24 @@ static void test_safe_save(void)
   rename(p, "/tmp/DKT_SS/D.BAK"); /* power lost between the two renames */
   CHECK(scfg_load(&b, p) > 0 && strcmp(scfg_get(&b, k), "k:120") == 0,
         "old settings found again after a stop in mid-save");
+  /* the game's own loader must find them too, and leave the files alone */
+  {
+    FILE *f;
+    unsetenv("DOS_PORT_BIND_JUMP");
+    rename(p, "/tmp/DKT_SS/D.BAK");
+    CHECK(file_size(p) < 0 && doskutsu_cfg_load(p) > 0 && getenv("DOS_PORT_BIND_JUMP") != NULL &&
+          strcmp(getenv("DOS_PORT_BIND_JUMP"), "k:120") == 0, "engine: settings read from the .BAK");
+    CHECK(file_size(p) < 0 && file_size("/tmp/DKT_SS/D.BAK") > 0, "engine: read only, nothing renamed");
+    unsetenv("DOS_PORT_BIND_JUMP");
+    f = fopen(p, "wb"); fputs("BIND_JUMP=k:77\r\n", f); fclose(f);
+    CHECK(doskutsu_cfg_load(p) == 1 && getenv("DOS_PORT_BIND_JUMP") != NULL &&
+          strcmp(getenv("DOS_PORT_BIND_JUMP"), "k:77") == 0,
+          "engine: the .CFG wins over a leftover .BAK");
+    unsetenv("DOS_PORT_BIND_JUMP");
+    remove(p);
+    CHECK(rename("/tmp/DKT_SS/D.BAK", p) == 0, "test files put back");
+    CHECK(doskutsu_cfg_load("/tmp/DKT_SS.X/NONE") == -1, "engine: no file and no .BAK is -1");
+  }
   CHECK(scfg_save(&a, p) == 0 && scfg_load(&b, p) > 0 &&
         strcmp(scfg_get(&b, k), "k:99") == 0, "the next save works");
 }
