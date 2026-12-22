@@ -1,0 +1,101 @@
+From 4ebfd51ccd27a5a0810ce1f2b241274d1180d60c Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Tue, 22 Dec 2026 01:13:35 -0800
+Subject: [PATCH 342/342] fix patch 0342 -- the settings file is written as
+ safely as the saves
+
+Why DOS needs this: settings_save() opened the only settings.dat with
+"wb" and checked nothing, so a full disk or a power cut left an empty or
+short file, and the controls and the last save slot were gone. A short
+file was even accepted if its first four bytes were right. It is now
+written beside the old one and swapped in (swap_in_file(), patch 0340).
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/settings.cpp | 42 +++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 35 insertions(+), 7 deletions(-)
+
+diff --git a/src/settings.cpp b/src/settings.cpp
+index a6bb719..47e36ca 100644
+--- a/src/settings.cpp
++++ b/src/settings.cpp
+@@ -12,6 +12,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <string>
++#include <unistd.h>
+ #include <vector>
+ 
+ const uint32_t SETTINGS_VERSION = (('7' << 24) + ('S' << 16) + ('X' << 8) + 'N'); // serves as both a version and magic
+@@ -27,6 +28,10 @@ static bool tryload(Settings *setfile)
+ 
+   LOG_INFO("Loading settings...");
+ 
++  // DOS-PORT (patch 0342): put back what a save that was cut off left behind
++  if (!file_exists(path.c_str()) && rename(side_name(path, ".tmp").c_str(), path.c_str()) != 0)
++    rename(side_name(path, ".bak").c_str(), path.c_str());
++
+   fp = myfopen(widen(path).c_str(), widen("rb").c_str());
+   if (!fp)
+   {
+@@ -35,7 +40,9 @@ static bool tryload(Settings *setfile)
+   }
+ 
+   setfile->version = 0;
+-  fread(setfile, sizeof(Settings), 1, fp);
++  // patch 0342: a file that was cut short is no settings file
++  if (fread(setfile, sizeof(Settings), 1, fp) != 1)
++    setfile->version = 0;
+   if (setfile->version != SETTINGS_VERSION)
+   {
+     LOG_ERROR("Wrong settings version {:#04x}.", setfile->version);
+@@ -133,10 +140,24 @@ bool settings_save(Settings *setfile)
+     setfile = &normal_settings;
+ 
+   LOG_INFO("Writing settings...");
+-  fp = myfopen(widen(path).c_str(), widen("wb").c_str());
++  // DOS-PORT (patch 0342): written beside the old file and swapped in when it is
++  // complete, like the saves. A full disk used to leave an empty file, and the
++  // controls and the last save slot were gone.
++  if (file_exists(path.c_str()))
++  {
++    fp = myfopen(widen(path).c_str(), widen("r+b").c_str());
++    if (!fp)
++    {
++      LOG_ERROR("{} can't be written (read-only?).", path);
++      return 1;
++    }
++    fclose(fp);
++  }
++  const std::string tmp = side_name(path, ".tmp");
++  fp = myfopen(widen(tmp).c_str(), widen("wb").c_str());
+   if (!fp)
+   {
+-    LOG_ERROR("Couldn't open file {}.", path);
++    LOG_ERROR("Couldn't open file {}.", tmp);
+     return 1;
+   }
+ 
+@@ -144,8 +165,15 @@ bool settings_save(Settings *setfile)
+     setfile->input_mappings[i] = input_get_mapping(i);
+ 
+   setfile->version = SETTINGS_VERSION;
+-  fwrite(setfile, sizeof(Settings), 1, fp);
+-
+-  fclose(fp);
+-  return 0;
++  bool ok = fwrite(setfile, sizeof(Settings), 1, fp) == 1;
++  ok = (fflush(fp) == 0) && ok;
++  ok = (fsync(fileno(fp)) == 0) && ok;
++  ok = (fclose(fp) == 0) && ok;
++  if (!ok)
++  {
++    LOG_ERROR("Writing {} failed; the old settings are unchanged.", tmp);
++    remove(tmp.c_str());
++    return 1;
++  }
++  return !swap_in_file(tmp, path);
+ }
+-- 
+2.47.3
+

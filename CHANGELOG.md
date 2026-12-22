@@ -9,6 +9,29 @@ internal docs and git history; this file keeps the user-facing summary.
 
 ### Fixed
 
+- **A failed save no longer costs you the old one.** The game wrote over
+  the only copy and never checked the result, so a full or
+  write-protected disk, or a power cut at the wrong moment, destroyed the
+  save while the game said "Game saved." It now writes the new save
+  beside the old one and swaps them only when the new one is complete. If
+  the machine stops in between, the game finds the good copy the next
+  time. Save files themselves are unchanged.
+- **You are told when a save fails.** The save screen stays open and says
+  so, and you can try again or pick another slot.
+- **A damaged or missing save no longer ends the game.** Loading one takes
+  you back to the title screen, and a damaged save shows as an empty slot.
+- **Your options and controls survive a failed write too.** The game's
+  `settings.dat` is now written the same safe way.
+- **Options > Sound no longer ends the game when sound is disabled in
+  SETUP.**
+- **SETUP keeps your old settings when it can't save.** A full or
+  write-protected disk used to leave an empty `DOSKUTSU.CFG`, and SETUP
+  then exited and lost your changes. The old file now stays, and SETUP
+  returns to its menu so you can try again.
+  If the machine stops in the middle of a save, SETUP and the game both
+  still find the old settings.
+- **"Auto-detect best settings" asks before it replaces your settings.**
+  It also resets keys, the joystick and the sound card.
 - **Three timers no longer depend on the machine's speed.** On a slow PC,
   enemies stayed in their "just hit" state too long, the old room ran for
   up to four more steps after you entered a door, and the room name stayed

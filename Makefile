@@ -131,6 +131,7 @@ help:
 	@echo "  make nxengine                    stage 4: NXEngine-evo -> build/doskutsu.exe"
 	@echo "  make all                         stages 1-4 end to end (default)"
 	@echo "  make setup                       build SETUP.EXE -> build/setup/setup.exe"
+	@echo "  make save-test                   Save-file host test (full disk, read-only, power loss)"
 	@echo "  make setup-test                  SETUP host unit tests (config loader + recommend)"
 	@echo
 	@echo "Test:"
@@ -415,6 +416,10 @@ setup-release: | djgpp-check
 # Host-side unit tests for SETUP's config loader + recommend matrix (no DJGPP,
 # no DOSBox, no network). Wired into `make smoke` below as a fast logic gate.
 # PATH reset to host-default so host cc avoids DJGPP `as` (org2mid trap).
+.PHONY: save-test
+save-test:
+	@PATH=/usr/local/bin:/usr/bin:/bin tests/run-save-test.sh
+
 .PHONY: setup-test
 setup-test:
 	@PATH=/usr/local/bin:/usr/bin:/bin $(MAKE) -C $(SETUP_DIR) test
@@ -437,7 +442,7 @@ smoke-fast: $(HELLO_EXE)
 	tests/run-smoke.sh --exe $(HELLO_EXE) --fast
 
 .PHONY: smoke
-smoke: $(HELLO_EXE) changelog-gate setup-test io-gate
+smoke: $(HELLO_EXE) changelog-gate setup-test save-test io-gate
 	tests/run-smoke.sh --exe $(HELLO_EXE)
 
 # --- CHANGELOG-presence ship-gate (v1.0.6) ----------------------------------

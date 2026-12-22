@@ -1,0 +1,382 @@
+From 0d1162342c2e519bf1b53d09766bf98dce0f38cb Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Tue, 22 Dec 2026 01:05:52 -0800
+Subject: [PATCH 340/342] fix patch 0340 -- a save that fails no longer costs
+ the old one
+
+Why DOS needs this: profile_save() opened the only copy with "wb" and
+checked nothing. A full or write-protected CF card, or power lost during
+a save, destroyed the old save while the game said "Game saved." DOS
+also can't rename over an existing file, so the swap needs its own steps.
+
+- The save is written to PROFILEn.TMP, checked and closed, then swapped in
+  through PROFILEn.BAK. If the machine stops in between, the next look for
+  the save finishes the swap. A save that works is byte-identical.
+- The save dialog stays open after a failure and says so.
+- A missing or damaged save goes back to the title. It used to end the
+  program: at the load itself, or in fgetl() as soon as the save list met
+  a file that was cut short.
+- The load list no longer accepts an empty slot.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/TextBox/SaveSelect.cpp | 34 +++++++++++--
+ src/common/misc.cpp        | 43 +++++++++++++++++
+ src/common/misc.h          |  2 +
+ src/debug.cpp              |  4 +-
+ src/main.cpp               | 15 +++---
+ src/profile.cpp            | 99 +++++++++++++++++++++++++++++++++++---
+ 6 files changed, 180 insertions(+), 17 deletions(-)
+
+diff --git a/src/TextBox/SaveSelect.cpp b/src/TextBox/SaveSelect.cpp
+index 3ee37ab..0aaa404 100644
+--- a/src/TextBox/SaveSelect.cpp
++++ b/src/TextBox/SaveSelect.cpp
+@@ -34,6 +34,8 @@ int fPicXOffset;
+ // half) does not step it again. Declared up here so DrawExtendedInfo()
+ // (above TickState in this file) can see it. One textbox.SaveSelect only.
+ static bool s_savesel_slid_state = false;
++// patch 0340: the last save attempt in this dialog failed
++static bool s_save_failed = false;
+ 
+ // I don't think it's possible to get 3-digit max life
+ // without hacking, but I accounted for it anyway.
+@@ -104,6 +106,7 @@ void TB_SaveSelect::SetVisible(bool enable, bool saving)
+     SDL_free(profile_name);
+   }
+ 
++  s_save_failed = false;
+   textbox.ClearText();
+ }
+ 
+@@ -125,6 +128,9 @@ void TB_SaveSelect::Run_Input()
+ {
+   int start;
+ 
++  if (justpushed(DOWNKEY) || justpushed(UPKEY))
++    s_save_failed = false;
++
+   if (justpushed(DOWNKEY))
+   {
+     start = fCurSel;
+@@ -168,9 +174,23 @@ void TB_SaveSelect::Run_Input()
+ 
+   if (justpushed(ACCEPT_BUTTON) || justpushed(ENTERKEY))
+   {
++    // patch 0340: nothing to load here. It used to end the game.
++    if (!fSaving && !fHaveProfile[fCurSel])
++    {
++      NXE::Sound::SoundManager::getInstance()->playSfx(NXE::Sound::SFX::SND_GUN_CLICK);
++      return;
++    }
++
+     fAborted = false;
+-    if (fSaving)
+-      game_save(fCurSel);
++    // patch 0340: a failed save keeps the dialog open and says so, instead of
++    // letting the script go on to "Game saved." Another slot can be tried, or
++    // the dialog closed as usual.
++    if (fSaving && game_save(fCurSel))
++    {
++      s_save_failed = true;
++      NXE::Sound::SoundManager::getInstance()->playSfx(NXE::Sound::SFX::SND_GUN_CLICK);
++      return;
++    }
+ 
+     settings->last_save_slot = fCurSel;
+     settings_save(); // record new save/load slot
+@@ -378,7 +398,15 @@ void TB_SaveSelect::Draw(void)
+   }
+ 
+   // draw extended info for current selection
+-  if (fHaveProfile[fCurSel])
++  if (s_save_failed)
++  {
++    // patch 0340
++    const int tx = ((Renderer::getInstance()->screenWidth / 2) - (MSG_W / 2)) + 12;
++    const int ty = ((Renderer::getInstance()->screenHeight - MSG_H) - 2) + 10;
++    Renderer::getInstance()->font.draw(tx, ty, _("Save failed!"));
++    Renderer::getInstance()->font.draw(tx, ty + 16, _("Disk full or read-only?"));
++  }
++  else if (fHaveProfile[fCurSel])
+     DrawExtendedInfo();
+ 
+   // DOS-PORT (patch 0224): end of the render half -- clear the slide latch
+diff --git a/src/common/misc.cpp b/src/common/misc.cpp
+index 7d702a0..9f8d930 100644
+--- a/src/common/misc.cpp
++++ b/src/common/misc.cpp
+@@ -241,6 +241,49 @@ int filesize(FILE *fp)
+   return sz;
+ }
+ 
++// DOS-PORT (patch 0340): fname with its extension replaced; the names stay 8.3.
++std::string side_name(const std::string &fname, const char *ext)
++{
++  size_t dot = fname.rfind('.');
++  size_t sep = fname.find_last_of("/\\");
++  if (dot == std::string::npos || (sep != std::string::npos && dot < sep))
++    return fname + ext;
++  return fname.substr(0, dot) + ext;
++}
++
++// DOS-PORT (patch 0340): put the finished file tmp in fname's place.
++//   1. fname -> .BAK   2. tmp -> fname   3. .BAK is deleted
++// DOS can't rename over an existing file, so there is a moment without fname.
++// A good copy exists at every step: whoever loads the file looks for the .TMP
++// and the .BAK when fname is missing. On failure fname is as it was and tmp is
++// gone.
++bool swap_in_file(const std::string &tmp, const std::string &fname)
++{
++  const std::string bak = side_name(fname, ".bak");
++  const bool had_old    = file_exists(fname.c_str());
++
++  if (had_old)
++  {
++    remove(bak.c_str());
++    if (rename(fname.c_str(), bak.c_str()) != 0)
++    {
++      LOG_ERROR("swap_in_file: unable to set {} aside; it is unchanged", fname);
++      remove(tmp.c_str());
++      return false;
++    }
++  }
++  if (rename(tmp.c_str(), fname.c_str()) != 0)
++  {
++    LOG_ERROR("swap_in_file: unable to rename {} to {}", tmp, fname);
++    if (had_old)
++      rename(bak.c_str(), fname.c_str());
++    remove(tmp.c_str());
++    return false;
++  }
++  remove(bak.c_str());
++  return true;
++}
++
+ bool file_exists(const char *fname)
+ {
+   FILE *fp;
+diff --git a/src/common/misc.h b/src/common/misc.h
+index 22908d5..d03a0ec 100644
+--- a/src/common/misc.h
++++ b/src/common/misc.h
+@@ -32,6 +32,8 @@ double fgetfcsv(FILE *fp);
+ void fgetline(FILE *fp, char *str, int maxlen);
+ int filesize(FILE *fp);
+ bool file_exists(const char *fname);
++std::string side_name(const std::string &fname, const char *ext);
++bool swap_in_file(const std::string &tmp, const std::string &fname);
+ char *stprintf(const char *fmt, ...);
+ int random(int min, int max);
+ uint32_t getrand();
+diff --git a/src/debug.cpp b/src/debug.cpp
+index 26cacbb..804d935 100644
+--- a/src/debug.cpp
++++ b/src/debug.cpp
+@@ -48,9 +48,9 @@ void DrawDebug(void)
+ 
+     if (justpushed(DEBUG_SAVE_KEY))
+     {
+-      game_save(settings->last_save_slot);
++      const bool failed = game_save(settings->last_save_slot); // patch 0340
+       NXE::Sound::SoundManager::getInstance()->playSfx(NXE::Sound::SFX::SND_SWITCH_WEAPON);
+-      console.Print("Game saved.");
++      console.Print(failed ? "Save failed." : "Game saved.");
+     }
+ 
+     if (justpushed(F6KEY))
+diff --git a/src/main.cpp b/src/main.cpp
+index 32b4364..7950111 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -3112,14 +3112,11 @@ int main(int argc, char *argv[])
+   // set null stage just to have something to do while we go to intro
+   game.switchstage.mapno = 0;
+ 
+-  char *profile_name = GetProfileName(settings->last_save_slot);
+-  if (settings->skip_intro && file_exists(profile_name))
++  if (settings->skip_intro && ProfileExists(settings->last_save_slot)) // patch 0340
+     game.switchstage.mapno = LOAD_GAME;
+   else
+     game.setmode(GM_INTRO);
+ 
+-  SDL_free(profile_name);
+-
+   // for debug
+   if (game.paused)
+   {
+@@ -3152,8 +3149,14 @@ int main(int argc, char *argv[])
+       LOG_DEBUG("= Loading game =");
+       if (game_load(settings->last_save_slot))
+       {
+-        fatal("savefile error");
+-        goto ingame_error;
++        // patch 0340: a missing or damaged save is no reason to end the
++        // program. Go back to the title the way "Reset" in the pause menu
++        // does, on the empty stage the game also starts from.
++        LOG_ERROR("save slot {} could not be loaded; back to the title", settings->last_save_slot);
++        game.switchmap(0, 0, 0, 0);
++        if (load_stage(0))
++          goto ingame_error;
++        game.reset();
+       }
+       fade.set_full(FADE_IN);
+     }
+diff --git a/src/profile.cpp b/src/profile.cpp
+index 82d411e..c7216d6 100644
+--- a/src/profile.cpp
++++ b/src/profile.cpp
+@@ -10,6 +10,7 @@
+ #include <cstdlib>
+ #include <sstream>
+ #include <string>
++#include <unistd.h>
+ 
+ // patch 0180 (SFXPAUSE-013) IO-audit hooks from main.cpp + a local
+ // RAII guard so profile_load / profile_save cover all return paths
+@@ -48,6 +49,52 @@ struct _IoAuditProfileGuard
+ #define MAX_WPN_SLOTS 8
+ #define MAX_TELE_SLOTS 8
+ 
++// DOS-PORT (patch 0340): saving never touches the only good copy.
++//
++// profile_save() writes PROFILEn.TMP, checks every write, and only then swaps it
++// in (swap_in_file() in common/misc.cpp). If the machine stops in the middle of
++// that, profile_recover() finishes the swap the next time the save is looked for.
++// A complete save: full length, both markers in place. A save cut short by a full
++// disk or a power loss fails here. fgetl()/fgeti() end the program at end of
++// file, so nothing may be parsed before this has passed.
++static bool _profile_complete(FILE *fp)
++{
++  bool ok = (fseek(fp, 0, SEEK_END) == 0 && ftell(fp) >= PROFILE_LENGTH);
++  ok = ok && fseek(fp, 0, SEEK_SET) == 0 && fverifystring(fp, "Do041220");
++  ok = ok && fseek(fp, PF_FLAGS_OFFS, SEEK_SET) == 0 && fverifystring(fp, "FLAG");
++  return fseek(fp, 0, SEEK_SET) == 0 && ok;
++}
++
++static bool _profile_complete(const std::string &name)
++{
++  FILE *fp = myfopen(widen(name).c_str(), widen("rb").c_str());
++  if (!fp)
++    return false;
++  bool ok = _profile_complete(fp);
++  fclose(fp);
++  return ok;
++}
++
++// The save is missing or damaged: put back what an interrupted save left behind,
++// the new copy if it is complete, else the old one. Returns true if one was found.
++static bool profile_recover(const char *pfname)
++{
++  for (const char *ext : {".tmp", ".bak"})
++  {
++    std::string from = side_name(pfname, ext);
++    if (!_profile_complete(from))
++      continue;
++    remove(pfname);
++    if (rename(from.c_str(), pfname) == 0)
++    {
++      LOG_WARN("profile_recover: '{}' restored from '{}'", pfname, from);
++      return true;
++    }
++    LOG_ERROR("profile_recover: could not rename '{}' to '{}'", from, pfname);
++  }
++  return false;
++}
++
+ // load savefile #num into the given Profile structure.
+ bool profile_load(const char *pfname, Profile *file)
+ {
+@@ -61,6 +108,10 @@ bool profile_load(const char *pfname, Profile *file)
+ //  memset(file, 0, sizeof(Profile));
+   file->wpnOrder.clear();
+ 
++  // patch 0340: a missing or damaged save may have a good copy beside it
++  if (!_profile_complete(std::string(pfname)))
++    profile_recover(pfname);
++
+   fp = myfopen(widen(pfname).c_str(), widen("rb").c_str());
+   if (!fp)
+   {
+@@ -68,7 +119,7 @@ bool profile_load(const char *pfname, Profile *file)
+     return 1;
+   }
+ 
+-  if (!fverifystring(fp, "Do041220"))
++  if (!_profile_complete(fp) || !fverifystring(fp, "Do041220"))
+   {
+     LOG_ERROR("profile_load: invalid savegame format: '{}'", pfname);
+     fclose(fp);
+@@ -179,11 +230,36 @@ bool profile_save(const char *pfname, Profile *file)
+   // patch 0180 (SFXPAUSE-013) IO-audit bracket (covers all returns).
+   _IoAuditProfileGuard _ioag("save_write", pfname);
+ 
++  // patch 0340: write beside the old save, see above.
++  const std::string tmpname = side_name(pfname, ".tmp");
++  const bool had_old = file_exists(pfname);
++
++  // A read-only save could still be renamed away, so ask first.
++  if (had_old)
++  {
++    fp = myfopen(widen(pfname).c_str(), widen("r+b").c_str());
++    if (!fp)
++    {
++      LOG_ERROR("profile_save: {} can't be written (read-only?)", pfname);
++      return 1;
++    }
++    fclose(fp);
++
++    // An old good copy is only left over if an earlier save was interrupted.
++    // Settle that before its .TMP is overwritten.
++    if (!_profile_complete(std::string(pfname)))
++      profile_recover(pfname);
++  }
++  else
++  {
++    profile_recover(pfname);
++  }
++
+   // stat("Writing saved game to %s...", pfname);
+-  fp = myfopen(widen(pfname).c_str(), widen("wb").c_str());
++  fp = myfopen(widen(tmpname).c_str(), widen("wb").c_str());
+   if (!fp)
+   {
+-    LOG_ERROR("profile_save: unable to open {}", pfname);
++    LOG_ERROR("profile_save: unable to open {}", tmpname);
+     return 1;
+   }
+ 
+@@ -270,8 +346,19 @@ bool profile_save(const char *pfname, Profile *file)
+ 
+   fbooleanflush(fp);
+ 
+-  fclose(fp);
+-  return 0;
++  // patch 0340: a full disk shows up in any of these, not only in the writes.
++  bool ok = !ferror(fp);
++  ok = (fflush(fp) == 0) && ok;
++  ok = (fsync(fileno(fp)) == 0) && ok;
++  ok = (fclose(fp) == 0) && ok;
++  if (!ok || !_profile_complete(tmpname))
++  {
++    LOG_ERROR("profile_save: writing {} failed; the old save is unchanged", tmpname);
++    remove(tmpname.c_str());
++    return 1;
++  }
++
++  return !swap_in_file(tmpname, pfname);
+ }
+ 
+ /*
+@@ -308,7 +395,7 @@ char *GetProfileName(int num)
+ bool ProfileExists(int num)
+ {
+   char *profile_name = GetProfileName(num);
+-  bool ret           = file_exists(profile_name);
++  bool ret           = file_exists(profile_name) || profile_recover(profile_name); // patch 0340
+   SDL_free(profile_name);
+   return ret;
+ }
+-- 
+2.47.3
+
