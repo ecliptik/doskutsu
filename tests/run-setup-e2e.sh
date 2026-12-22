@@ -234,6 +234,7 @@ launch_dosbox() {
     -c 'SET SDL_DOS_AUDIO_SB_SKIP_DETECTION=1'
     -c 'SET SDL_INVALID_PARAM_CHECKS=0'
     -c 'SET DOS_PORT_LOG_VERBOSE=1'
+    -c 'SET DOS_PORT_LOG_SYNC=1'   # the log is buffered since 1.8; we kill DOSBox-X, so commit every line
     -c 'C:')
   args+=("$@")
   # When capturing audio (option b), route DOSBox-X's SDL2 audio output to the

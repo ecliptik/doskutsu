@@ -441,8 +441,14 @@ $(HELLO_EXE): $(HELLO_SRC) | djgpp-check
 smoke-fast: $(HELLO_EXE)
 	tests/run-smoke.sh --exe $(HELLO_EXE) --fast
 
+# A save that can't be loaded leads to the title, not to DOS or the credits
+# (patch 0340). Needs the built game, data/ and an X server package (Xvfb).
+.PHONY: load-fail-test
+load-fail-test: $(BUILD_DIR)/doskutsu.exe
+	tests/run-load-fail-test.sh
+
 .PHONY: smoke
-smoke: $(HELLO_EXE) changelog-gate setup-test save-test io-gate
+smoke: $(HELLO_EXE) changelog-gate setup-test save-test io-gate load-fail-test
 	tests/run-smoke.sh --exe $(HELLO_EXE)
 
 # --- CHANGELOG-presence ship-gate (v1.0.6) ----------------------------------
