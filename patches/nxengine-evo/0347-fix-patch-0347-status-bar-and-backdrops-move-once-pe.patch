@@ -1,0 +1,313 @@
+From b23545f52fe29489d44a7633fb3d320c5bb77739 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Tue, 22 Dec 2026 14:01:51 -0800
+Subject: [PATCH] fix patch 0347 -- status bar and backdrops move once per
+ tick, not per frame
+
+Why DOS needs this: under FIXED_TIMESTEP a slow machine draws fewer frames
+than logic ticks. The status bar (health bar running down, weapon slide,
+boss bar, XP flash), the backdrops that scroll by themselves and the air
+bubble kept their step inside the drawing code, so below 50 fps they ran in
+slow motion, and above 50 fps too fast.
+
+The steps now run at the end of each GM_NORMAL logic tick. FT=0 and every
+other mode keep them in the drawing code, one step per frame as authored.
+SDL_HINT_DOS_DRAW_STEPS_FT=0 restores the old behaviour.
+
+A damage number also stays where its enemy was after the enemy is gone. That
+place came from the last drawn frame, one pixel off at 18 fps; it now comes
+from the last tick.
+
+Not included: the Organya fade-out (SoundManager::runFade), also stepped per
+frame.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/game.cpp      | 46 ++++++++++++++++++++++++++++++++++++++++-
+ src/game.h        |  4 ++++
+ src/map.cpp       | 24 ++++++++++++++++++----
+ src/player.cpp    | 27 +++++++++++++++++-------
+ src/statusbar.cpp | 52 +++++++++++++++++++++++++++++++----------------
+ 5 files changed, 124 insertions(+), 29 deletions(-)
+
+diff --git a/src/game.cpp b/src/game.cpp
+index 571b1a8..39d6e11 100644
+--- a/src/game.cpp
++++ b/src/game.cpp
+@@ -487,6 +487,30 @@ bool ft_split_draw_active()
+   return fixed_timestep_active() && game._tick_dispatch == Game::TD_GM_NORMAL_SPLIT;
+ }
+ 
++// DOS-PORT (patch 0347): animations that advanced where they are drawn take one
++// step per logic tick, not one per displayed frame.
++//
++// The status bar (health bar running down, weapon slide, boss bar, XP flash),
++// the backdrops that scroll by themselves, the air bubble and the place where
++// a damage number stays kept their step inside the drawing code. At one frame
++// per tick that is the authored speed.
++// Under FIXED_TIMESTEP a slow machine draws fewer frames than ticks and they
++// ran in slow motion; one faster than 50 fps ran them too fast. The steps now
++// run at the end of each GM_NORMAL logic tick, like the hit shake (0335).
++// FT=0 and every other mode keep them in the drawing code.
++// Strict-"0" killswitch: SDL_HINT_DOS_DRAW_STEPS_FT=0.
++static int g_draw_steps_ft = -1; // -1 undecided / 0 off / 1 on
++bool draw_steps_in_tick()
++{
++  if (g_draw_steps_ft < 0)
++  {
++    const char *e   = std::getenv("SDL_HINT_DOS_DRAW_STEPS_FT");
++    g_draw_steps_ft = (e && e[0] == '0' && e[1] == '\0') ? 0 : 1;
++    LOG_INFO("status bar and backdrop steps per tick: {}", g_draw_steps_ft ? "ENABLED (default)" : "DISABLED (killswitch; counts displayed frames)");
++  }
++  return g_draw_steps_ft == 1 && ft_split_draw_active();
++}
++
+ // DOS-PORT (patch 0336): leave the catch-up loop once a stage change is pending.
+ // gameloop() acts on switchstage.mapno between frames, so a slow frame ran up to
+ // MAX_CATCHUP-1 further ticks in the old room after a door had triggered.
+@@ -729,6 +753,25 @@ void Game::tick_state(void)
+   NXE::Diag::g_w237_prev_scroll_x = map.displayed_xscroll;
+   NXE::Diag::g_w237_prev_scroll_y = map.displayed_yscroll;
+   ++NXE::Diag::g_w237_total_frames_block;
++
++  // patch 0347: after the fade has advanced, which the status bar steps read,
++  // as in a 1:1 frame.
++  if (!game.paused && draw_steps_in_tick())
++  {
++    // A number stays where its enemy was last seen once that enemy is gone.
++    // Taken from the last drawn frame, that place depended on the frame rate.
++    for (Object *o = lowestobject; o != NULL; o = o->higher)
++      if (o != player)
++        o->DamageText->UpdatePos(o);
++    if (!player->hide && !player->disabled)
++    {
++      player->DamageText->UpdatePos(player);
++      player->XPText->UpdatePos(player);
++    }
++    map_backdrop_step();
++    player_shield_step();
++    statusbar_step();
++  }
+ }
+ 
+ // DOS-PORT (patch 0152, Phase 11 wave-56 -- Track B B1): the drawcall
+@@ -1457,7 +1500,8 @@ void DrawScene(void)
+       continue; // player drawn specially in DrawPlayer
+ 
+     // keep it's floattext linked with it's position
+-    o->DamageText->UpdatePos(o);
++    if (!draw_steps_in_tick()) // patch 0347
++      o->DamageText->UpdatePos(o);
+ 
+     // shake enemies that were just hit. when they stop shaking,
+     // start rising up how many damage they took.
+diff --git a/src/game.h b/src/game.h
+index ebaeb93..fd1063a 100644
+--- a/src/game.h
++++ b/src/game.h
+@@ -256,6 +256,10 @@ void game_tick_normal_render(void);
+ bool fixed_timestep_active();
+ bool ft_split_draw_active();   // patch 0335
+ bool shake_ft_active();        // patch 0335
++bool draw_steps_in_tick();     // patch 0347
++void statusbar_step();         // patch 0347, statusbar.cpp
++void map_backdrop_step();      // patch 0347, map.cpp
++void player_shield_step();     // patch 0347, player.cpp
+ bool catchup_stage_stop_active(); // patch 0336
+ bool mapname_ft_active();      // patch 0337
+ bool menu_slide_ft_active(); // patch 0224: menu slide-in 50 Hz fix killswitch
+diff --git a/src/map.cpp b/src/map.cpp
+index 39c284d..671cb5a 100644
+--- a/src/map.cpp
++++ b/src/map.cpp
+@@ -2413,8 +2413,8 @@ void map_draw_backdrop(void)
+       break;
+ 
+     case BK_FASTLEFT: // Ironhead
+-      if (game.mode == GM_NORMAL && !game.frozen && !game.paused)
+-        map.parscroll_x += 6;
++      if (!draw_steps_in_tick()) // patch 0347
++        map_backdrop_step();
+       map.parscroll_y = 0;
+       break;
+ 
+@@ -2448,7 +2448,8 @@ void map_draw_backdrop(void)
+         if (bg_src && bg_src->format == win->format)
+         {
+           // Single point of state mutation per frame.
+-          _fastleft_layered_update_parscroll(r);
++          if (!draw_steps_in_tick()) // patch 0347
++            _fastleft_layered_update_parscroll(r);
+           cache_path_engaged = true;
+ 
+           const bool cache_hit =
+@@ -2594,7 +2595,7 @@ void map_draw_backdrop(void)
+       // directly (DrawFastLeftLayered's decrement is now in a separate
+       // helper). Otherwise call the original DrawFastLeftLayered which
+       // does the decrement itself.
+-      if (!cache_path_engaged)
++      if (!cache_path_engaged && !draw_steps_in_tick()) // patch 0347
+         _fastleft_layered_update_parscroll(r);
+       DrawFastLeftLayered();
+       return;
+@@ -2956,6 +2957,21 @@ void _fastleft_layered_update_parscroll(Renderer *r)
+       map.parscroll_x = 0;
+ }
+ 
++// DOS-PORT (patch 0347): one step of the backdrops that scroll by themselves.
++void map_backdrop_step()
++{
++  extern int flipacceltime; // no backdrop is drawn, or moved, meanwhile
++  if (flipacceltime)
++    return;
++  if (map.scrolltype == BK_FASTLEFT)
++  {
++    if (game.mode == GM_NORMAL && !game.frozen && !game.paused)
++      map.parscroll_x += 6;
++  }
++  else if (map.scrolltype == BK_FASTLEFT_LAYERS || map.scrolltype == BK_FASTLEFT_LAYERS_NOFALLLEFT)
++    _fastleft_layered_update_parscroll(Renderer::getInstance());
++}
++
+ void DrawFastLeftLayered(void)
+ {
+   int layer_ys[] = {87, 122, 145, 176, 240};
+diff --git a/src/player.cpp b/src/player.cpp
+index 4c4c807..4dee346 100644
+--- a/src/player.cpp
++++ b/src/player.cpp
+@@ -1722,6 +1722,19 @@ void GetPlayerShootPoint(int *x_out, int *y_out)
+   *y_out = y;
+ }
+ 
++// DOS-PORT (patch 0347): one step of the air bubble; it only runs while drawn.
++void player_shield_step()
++{
++  if (player->hide || player->disabled || player->hurt_flash_state)
++    return;
++  if (((player->touchattr & TA_WATER) && (player->equipmask & EQUIP_AIRTANK)) || player->movementmode == MOVEMODE_ZEROG)
++    if (++player->water_shield_timer > 1)
++    {
++      player->water_shield_frame ^= 1;
++      player->water_shield_timer = 0;
++    }
++}
++
+ // draws the player
+ void DrawPlayer(void)
+ {
+@@ -1732,8 +1745,11 @@ void DrawPlayer(void)
+ 
+   // keep his floattext position linked--do NOT update this if he is hidden
+   // so that floattext doesn't follow him after he dies.
+-  player->DamageText->UpdatePos(player);
+-  player->XPText->UpdatePos(player);
++  if (!draw_steps_in_tick()) // patch 0347
++  {
++    player->DamageText->UpdatePos(player);
++    player->XPText->UpdatePos(player);
++  }
+ 
+   // get screen position to draw him at
+   scr_x = (player->x / CSFI) - (map.displayed_xscroll / CSFI);
+@@ -1768,11 +1784,8 @@ void DrawPlayer(void)
+     {
+       Renderer::getInstance()->sprites.drawSpriteAtDp(scr_x, scr_y, SPR_WATER_SHIELD, player->water_shield_frame, player->dir);
+ 
+-      if (++player->water_shield_timer > 1)
+-      {
+-        player->water_shield_frame ^= 1;
+-        player->water_shield_timer = 0;
+-      }
++      if (!draw_steps_in_tick()) // patch 0347
++        player_shield_step();
+     }
+   }
+ 
+diff --git a/src/statusbar.cpp b/src/statusbar.cpp
+index 7965159..a323722 100644
+--- a/src/statusbar.cpp
++++ b/src/statusbar.cpp
+@@ -400,6 +400,37 @@ void niku_draw(int value, bool force_white)
+   Renderer::getInstance()->sprites.drawSprite(NIKU_X + 30, NIKU_Y, SPR_NIKU_PUNC);
+ }
+ 
++// DOS-PORT (patch 0347): everything on the status bar that advances, one step.
++// Runs once per logic tick, or once per draw where a frame is a tick.
++static bool s_xpflash_on = false;
++void statusbar_step()
++{
++  RunStatusBar();
++
++  if (game.bossbar.object && !game.bossbar.defeated)
++  {
++    // e.g. bosses w/ multiple forms (Ballos)
++    if (game.bossbar.object->hp > game.bossbar.starting_hp)
++      game.bossbar.starting_hp = game.bossbar.object->hp;
++
++    RunPercentBar(&game.bossbar.bar, game.bossbar.object->hp);
++  }
++
++  // the XP flash only runs while the XP bar is drawn
++  if (game.frozen || player->inputs_locked || fade.getstate() != FS_NO_FADE || !player->hp || player->hurt_flash_state)
++    return;
++  if (statusbar.xpflashcount)
++  {
++    s_xpflash_on = (++statusbar.xpflashstate & 2) != 0;
++    statusbar.xpflashcount--;
++  }
++  else
++  {
++    s_xpflash_on           = false;
++    statusbar.xpflashstate = 0;
++  }
++}
++
+ void DrawStatusBar(void)
+ {
+   int level, curxp, maxxp;
+@@ -410,7 +441,8 @@ void DrawStatusBar(void)
+   // debug("%s", game.bossbar.defeated ? "true" : "false");
+ 
+   // handle animations etc
+-  RunStatusBar();
++  if (!draw_steps_in_tick()) // patch 0347
++    statusbar_step();
+ 
+   // draw boss bar
+   if (game.bossbar.object && !game.bossbar.defeated)
+@@ -423,11 +455,6 @@ void DrawStatusBar(void)
+     Renderer::getInstance()->sprites.drawSprite(BOSS_X, BOSS_Y + 8, SPR_TEXTBOX, 2, 0);
+     Renderer::getInstance()->sprites.drawSprite(BOSS_X + 8, BOSS_Y + 4, SPR_BOSSHPICON, 0, 0);
+ 
+-    // e.g. bosses w/ multiple forms (Ballos)
+-    if (game.bossbar.object->hp > game.bossbar.starting_hp)
+-      game.bossbar.starting_hp = game.bossbar.object->hp;
+-
+-    RunPercentBar(&game.bossbar.bar, game.bossbar.object->hp);
+     DrawPercentBar(&game.bossbar.bar, BOSS_X + 40, BOSS_Y + 5, game.bossbar.object->hp, game.bossbar.starting_hp,
+                    BOSSBAR_W);
+   }
+@@ -474,17 +501,8 @@ void DrawStatusBar(void)
+       // draw the white flashing if we just got more XP
+       // the time-left and flash-state are in separate variables--
+       // otherwise the Spur will not flash XP bar
+-      if (statusbar.xpflashcount)
+-      {
+-        if (++statusbar.xpflashstate & 2)
+-        {
+-          Renderer::getInstance()->sprites.drawSprite(XPBAR_X + slide.lv_offset, XPBAR_Y, SPR_XPBAR, FRAME_XP_FLASH, 0);
+-        }
+-
+-        statusbar.xpflashcount--;
+-      }
+-      else
+-        statusbar.xpflashstate = 0;
++      if (s_xpflash_on) // patch 0347: stepped in statusbar_step()
++        Renderer::getInstance()->sprites.drawSprite(XPBAR_X + slide.lv_offset, XPBAR_Y, SPR_XPBAR, FRAME_XP_FLASH, 0);
+ 
+       // draw "MAX"
+       if (maxed_out)
+-- 
+2.47.3
+
