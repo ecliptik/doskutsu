@@ -87,8 +87,9 @@ logic tick and writes them at exit. Two runs of the same reel on the same build 
 give the same file, apart from the last word (cosmetic: on-screen effects only). This
 is the check to use; the 25-tick position trace can match while enemy state differs.
 
-Covered so far: six reels in DOSBox-X at several speeds, and two of them on a 486DX2-66
-against the DOSBox-X result. Boss fights, water and the endings are not covered yet.
+Covered so far: six reels in DOSBox-X at several speeds, and two of them on a Pentium
+OverDrive 83 against the DOSBox-X result. No real 486 has been checked yet, and boss
+fights, water and the endings are not covered.
 
 ### Warp integration + auto-start
 

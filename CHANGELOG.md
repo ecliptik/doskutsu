@@ -5,7 +5,10 @@ All notable changes to DOSKUTSU are documented here. Format follows [Keep a Chan
 Per-wave performance detail, measurement logs, and analysis live in the project's
 internal docs and git history; this file keeps the user-facing summary.
 
-## [Unreleased]
+## [1.8.3] - 2026-12-22
+
+Safer saves: a full or write-protected disk no longer costs you a save or
+your settings. The game also keeps its timing on slow PCs.
 
 ### Fixed
 
@@ -45,6 +48,18 @@ internal docs and git history; this file keeps the user-facing summary.
 
 - `DOS_PORT_TAS_STATEHASH=FILE` records the game state at every step, to
   check that two replays of the same input really match. Off by default.
+
+### Tested
+
+- On a Gateway 2000 with a Pentium OverDrive 83, an ATI Mach64 and a
+  PicoGUS in Sound Blaster mode: two recorded replays, twice each (50.3
+  and 50.4 fps in one, 42.8 fps both times in the other), a save, loading
+  it after a restart, and a change in SETUP. No errors in the logs. The
+  new timing code costs no speed: with it on and off in turns, four runs
+  each way per replay, the difference was within the noise.
+- In DOSBox-X and in a test on the build machine: saving with a full
+  disk, with a read-only file, and with a stop after every step of a save.
+- Not tested: a real power cut, and the timing changes on a real 486.
 
 ## [1.8.2] - 2026-12-21
 
