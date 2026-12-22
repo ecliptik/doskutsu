@@ -18,8 +18,8 @@
  * Header-only so it is unit-testable outside the patch and shares the key
  * registry with SETUP.EXE. ASCII-only; C / C++ compatible.
  *
- * Returns the number of keys applied, or -1 if the file could not be
- * opened (no config present -- the normal first-run case).
+ * Returns the number of keys applied, or -1 if neither the file nor its .BAK
+ * could be opened (no config present -- the normal first-run case).
  */
 
 #include <stdio.h>
@@ -94,6 +94,32 @@ static inline void dkt_copy_trunc(char *dst, int dstsz, const char *src)
   dst[n] = '\0';
 }
 
+/* SETUP saves through a .BAK (setup/setupcfg.c). If the machine stopped between
+ * its two renames, the settings exist only as DOSKUTSU.BAK. Read them from
+ * there; putting the file back is SETUP's job. */
+static inline FILE *dkt_open_bak(const char *path)
+{
+  char bak[260];
+  size_t i, stem = strlen(path);
+
+  for (i = stem; i > 0; --i)
+  {
+    char c = path[i - 1];
+    if (c == '/' || c == '\\' || c == ':')
+      break;
+    if (c == '.')
+    {
+      stem = i - 1;
+      break;
+    }
+  }
+  if (stem + 5 > sizeof(bak))
+    return NULL;
+  memcpy(bak, path, stem);
+  memcpy(bak + stem, ".BAK", 5);
+  return fopen(bak, "rb");
+}
+
 /* Full loader. ovr/ovr_max/ovr_count may be NULL/0 -- then this behaves
  * exactly like the historic doskutsu_cfg_load() (which is now a wrapper).
  * *ovr_count reports the number of overrides DETECTED, which may exceed
@@ -114,6 +140,8 @@ static inline int doskutsu_cfg_load_ex(const char *path, dkt_override_t *ovr,
     path = DKT_CFG_DEFAULT_PATH;
 
   f = fopen(path, "rb"); /* DOS-PORT: always "rb" -- never text mode */
+  if (f == NULL)
+    f = dkt_open_bak(path);
   if (f == NULL)
     return -1;
 

@@ -57,6 +57,17 @@ static int scfg_is_space(char ch)
   return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
 }
 
+/* path with its extension replaced (8.3-safe): DOSKUTSU.CFG -> DOSKUTSU.TMP */
+static void side_path(const char *path, const char *ext, char *out, size_t cap)
+{
+  const char *dot = strrchr(path, '.');
+  const char *sl  = strrchr(path, '/');
+  const char *bs  = strrchr(path, '\\');
+  int n = (int)strlen(path);
+  if (dot && (!sl || dot > sl) && (!bs || dot > bs)) n = (int)(dot - path);
+  snprintf(out, cap, "%.*s%s", n, path, ext);
+}
+
 int scfg_load(scfg_t *c, const char *path)
 {
   FILE *f;
@@ -66,7 +77,16 @@ int scfg_load(scfg_t *c, const char *path)
   scfg_defaults(c);
 
   f = fopen(path, "rb"); /* DOS-PORT: always binary mode */
-  if (!f) return -1;
+  if (!f)
+  {
+    /* a save that was cut off between its two renames: put the old file back */
+    char bak[128];
+    if (strlen(path) > sizeof(bak) - 5) return -1;
+    side_path(path, ".BAK", bak, sizeof(bak));
+    if (rename(bak, path) != 0) return -1;
+    f = fopen(path, "rb");
+    if (!f) return -1;
+  }
 
   while (fgets(line, (int)sizeof(line), f))
   {
@@ -110,12 +130,32 @@ int scfg_load(scfg_t *c, const char *path)
   return read_count;
 }
 
+/* The new file is written beside the old one and swapped in only once it is
+ * complete, so a full or write-protected disk leaves the old settings alone.
+ * DOS can't rename over an existing file, hence the step through .BAK. If the
+ * machine stops between the two renames, scfg_load() finds the .BAK. */
 int scfg_save(const scfg_t *c, const char *path)
 {
   FILE *f;
-  int   i;
+  int   i, had_old;
+  char  tmp[128], bak[128];
 
-  f = fopen(path, "wb"); /* CRLF written explicitly for DOS-edit friendliness */
+  if (strlen(path) > sizeof(tmp) - 5) return -1;
+  side_path(path, ".TMP", tmp, sizeof(tmp));
+  side_path(path, ".BAK", bak, sizeof(bak));
+
+  f = fopen(path, "rb");
+  had_old = (f != NULL);
+  if (f) fclose(f);
+  if (had_old)
+  {
+    /* a read-only file could still be renamed away: ask first */
+    f = fopen(path, "r+b");
+    if (!f) return -1;
+    fclose(f);
+  }
+
+  f = fopen(tmp, "wb"); /* CRLF written explicitly for DOS-edit friendliness */
   if (!f) return -1;
 
   fputs("; DOSKUTSU.CFG -- written by SETUP.EXE.\r\n", f);
@@ -160,12 +200,28 @@ int scfg_save(const scfg_t *c, const char *path)
    * returned. Report either as -1 so cfg_write_toast()'s "disk full / read-only"
    * branch fires instead of falsely claiming "Settings saved" over a truncated
    * DOSKUTSU.CFG. */
-  if (ferror(f))
+  i = ferror(f);
+  if (fclose(f) != 0 || i)
   {
-    fclose(f);
+    remove(tmp);
     return -1;
   }
-  if (fclose(f) != 0)
+
+  if (had_old)
+  {
+    remove(bak);
+    if (rename(path, bak) != 0)
+    {
+      remove(tmp);
+      return -1;
+    }
+  }
+  if (rename(tmp, path) != 0)
+  {
+    if (had_old) rename(bak, path);
+    remove(tmp);
     return -1;
+  }
+  if (had_old) remove(bak);
   return 0;
 }
