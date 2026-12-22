@@ -11,11 +11,12 @@ internal docs and git history; this file keeps the user-facing summary.
 
 - **A failed save no longer costs you the old one.** The game wrote over
   the only copy and never checked the result, so a full or
-  write-protected disk, or a power cut at the wrong moment, destroyed the
-  save while the game said "Game saved." It now writes the new save
-  beside the old one and swaps them only when the new one is complete. If
-  the machine stops in between, the game finds the good copy the next
-  time. Save files themselves are unchanged.
+  write-protected disk destroyed the save while the game said "Game
+  saved." It now writes the new save beside the old one and swaps them
+  only when the new one is complete. If the game stops in between, it
+  finds the good copy the next time. Save files themselves are unchanged.
+  With a disk cache that delays writes, such as SMARTDRV with write-behind
+  on, a power cut can still cost data; this was not tested.
 - **You are told when a save fails.** The save screen stays open and says
   so, and you can try again or pick another slot.
 - **A damaged or missing save no longer ends the game.** Loading one takes
@@ -27,9 +28,8 @@ internal docs and git history; this file keeps the user-facing summary.
 - **SETUP keeps your old settings when it can't save.** A full or
   write-protected disk used to leave an empty `DOSKUTSU.CFG`, and SETUP
   then exited and lost your changes. The old file now stays, and SETUP
-  returns to its menu so you can try again.
-  If the machine stops in the middle of a save, SETUP and the game both
-  still find the old settings.
+  returns to its menu so you can try again. If SETUP is stopped in the
+  middle of a save, SETUP and the game both still find the old settings.
 - **"Auto-detect best settings" asks before it replaces your settings.**
   It also resets keys, the joystick and the sound card.
 - **Three timers no longer depend on the machine's speed.** On a slow PC,
