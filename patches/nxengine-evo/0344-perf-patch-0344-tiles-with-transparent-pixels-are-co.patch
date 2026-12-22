@@ -1,0 +1,270 @@
+From e52a6f5cf092376675442e7eadd3a22fd2189414 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Tue, 22 Dec 2026 11:07:36 -0800
+Subject: [PATCH 344/346] perf patch 0344 -- tiles with transparent pixels are
+ copied 4 pixels at a time
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/graphics/BlitSpans.h  |   5 ++
+ src/graphics/Renderer.cpp | 134 +++++++++++++++++++++++++++++++++++++-
+ src/graphics/Surface.cpp  |  19 ++++++
+ src/graphics/Surface.h    |   5 ++
+ 4 files changed, 160 insertions(+), 3 deletions(-)
+
+diff --git a/src/graphics/BlitSpans.h b/src/graphics/BlitSpans.h
+index 9961a5a..46be226 100644
+--- a/src/graphics/BlitSpans.h
++++ b/src/graphics/BlitSpans.h
+@@ -85,6 +85,11 @@ bool tile_dword_copy_enabled();
+ // is the only event that can change the pixels.
+ unsigned char *build_opaque_tile_table(SDL_Surface *s, std::uint8_t colorkey);
+ 
++// DOS-PORT (patch 0344): masked 4-pixel tile copy. The table holds one byte per
++// 4-pixel group (64 per 16x16 tile, rows first); bit i set = pixel i is drawn.
++bool tile_mask_copy_enabled();
++unsigned char *build_tile_mask_table(SDL_Surface *s, std::uint8_t colorkey);
++
+ }; // namespace Graphics
+ }; // namespace NXE
+ 
+diff --git a/src/graphics/Renderer.cpp b/src/graphics/Renderer.cpp
+index 3269d0f..7b7ef17 100644
+--- a/src/graphics/Renderer.cpp
++++ b/src/graphics/Renderer.cpp
+@@ -474,6 +474,7 @@ std::uint32_t g_drawtile_fast_bg_calls_count_block    = 0;
+ // unmeasured for eleven waves precisely because nothing could witness it.
+ static std::uint32_t g_tdc_engaged_block  = 0;
+ static std::uint32_t g_tdc_fallback_block = 0;
++static std::uint32_t g_tile_mask_block    = 0;  // patch 0344
+ }  // namespace Diag
+ }  // namespace NXE
+ 
+@@ -2729,13 +2730,15 @@ void _maybe_flush_phase_timing_audit()
+   // DOS-PORT (patch 0316): UNGATED engagement line -- a plain fps cell must
+   // be able to prove the lever engaged without enabling instrumentation that
+   // perturbs the number it is measuring.
+-  if (NXE::Diag::g_tdc_engaged_block || NXE::Diag::g_tdc_fallback_block)
++  if (NXE::Diag::g_tdc_engaged_block || NXE::Diag::g_tdc_fallback_block || NXE::Diag::g_tile_mask_block)
+   {
+-    LOG_INFO("[tile-dword-copy n=100 engaged={} fallback={}]",
+-             NXE::Diag::g_tdc_engaged_block, NXE::Diag::g_tdc_fallback_block);
++    LOG_INFO("[tile-dword-copy n=100 engaged={} masked={} fallback={}]",
++             NXE::Diag::g_tdc_engaged_block, NXE::Diag::g_tile_mask_block,
++             NXE::Diag::g_tdc_fallback_block);
+   }
+   NXE::Diag::g_tdc_engaged_block  = 0;
+   NXE::Diag::g_tdc_fallback_block = 0;
++  NXE::Diag::g_tile_mask_block    = 0;
+ 
+   // patch 0132: reset counters unconditionally.
+   NXE::Diag::g_drawtile_fast_bg_engaged_count_block  = 0;
+@@ -4664,6 +4667,10 @@ bool Renderer::initVideo()
+            "[tile-dword-copy n=100 engaged=.. fallback=..] line.",
+            tile_dword_copy_enabled() ? "ENABLED (default)"
+                                      : "DISABLED (SDL_HINT_DOS_TILE_DWORD_COPY=0)");
++  // DOS-PORT (patch 0344)
++  LOG_INFO("Renderer::initVideo: tile mask-copy lever {} (tiles with transparent pixels or "
++           "cut off by the edge go 4 pixels at a time; SDL_HINT_DOS_TILE_MASK_COPY=0 disables)",
++           tile_mask_copy_enabled() ? "ENABLED (default)" : "DISABLED");
+ 
+   // DOS-PORT (patch 0327): BG-tilemap tile-census instrumentation
+   // engagement banner -- always emitted (both states) so the smoke gate
+@@ -7467,6 +7474,100 @@ static inline void _tile_dword_copy_16(SDL_Surface *dst, SDL_Surface *src,
+   }
+ }
+ 
++// DOS-PORT (patch 0344): masked 4-pixel tile copy.
++//
++// drawTileFast sent every tile with a transparent pixel, and every tile cut
++// off by the screen edge, through _blit_indexed's loop: one compare and one
++// store per pixel, 256 per tile. Egg Corridor has about 87 such tiles on
++// screen; the loop took 2.5 ms of a 24 ms frame on a Pentium OverDrive 83
++// (stack profile, 2026-12-22).
++//
++// Here each group of 4 pixels is one table byte: 0 = nothing to draw,
++// 15 = plain store, anything else = (dst & keep) | src. The colorkey is 0, so
++// the transparent source bytes are already 0 and need no mask of their own.
++//
++// This is not ASM_BLIT (0145), which copied runs of opaque pixels. Its cost
++// grew with the number of runs, and tiles have many short ones. The cost here
++// is the same for any pattern. The table is 64 bytes per tile, 15 KB for a
++// 16x15 tileset, and one 16-byte cache line covers 4 rows.
++//
++// SDL_HINT_DOS_TILE_MASK_COPY=0 disables.
++bool tile_mask_copy_enabled()
++{
++  static const bool v = !_strict_falsy_env("SDL_HINT_DOS_TILE_MASK_COPY");
++  return v;
++}
++
++unsigned char *build_tile_mask_table(SDL_Surface *s, std::uint8_t colorkey)
++{
++  if (!s || !s->pixels || s->format != SDL_PIXELFORMAT_INDEX8 || colorkey != 0)
++    return nullptr;
++  const int cols = s->w / TILE_W;
++  const int rows = s->h / TILE_H;
++  if (cols <= 0 || rows <= 0 || cols * TILE_W != s->w || rows * TILE_H != s->h)
++    return nullptr;
++  unsigned char *tbl = new (std::nothrow) unsigned char[(size_t)cols * rows * 64];
++  if (!tbl)
++    return nullptr;
++  unsigned char *out = tbl;
++  for (int t = 0; t < cols * rows; ++t)
++  {
++    const Uint8 *p = (const Uint8 *)s->pixels
++                     + (size_t)(t / cols) * TILE_H * s->pitch + (t % cols) * TILE_W;
++    for (int r = 0; r < TILE_H; ++r, p += s->pitch)
++      for (int g = 0; g < TILE_W; g += 4)
++        *out++ = (unsigned char)((p[g] ? 1 : 0) | (p[g + 1] ? 2 : 0)
++                                 | (p[g + 2] ? 4 : 0) | (p[g + 3] ? 8 : 0));
++  }
++  LOG_INFO("tile-mask-copy: table built {}x{} tiles, {} bytes", cols, rows, cols * rows * 64);
++  return tbl;
++}
++
++// Destination bytes to keep, by group mask (little endian: pixel 0 = low byte).
++static const Uint32 _tile_keep[16] = {
++    0xFFFFFFFFu, 0xFFFFFF00u, 0xFFFF00FFu, 0xFFFF0000u,
++    0xFF00FFFFu, 0xFF00FF00u, 0xFF0000FFu, 0xFF000000u,
++    0x00FFFFFFu, 0x00FFFF00u, 0x00FF00FFu, 0x00FF0000u,
++    0x0000FFFFu, 0x0000FF00u, 0x000000FFu, 0x00000000u};
++
++// Columns [c0,c1) and rows [r0,r1) of the tile are visible; sp and dp point at
++// the tile's (possibly off-screen) top left corner. m = the tile's 64 masks.
++static inline void _tile_mask_copy_16(Uint8 *dp, int dpitch, const Uint8 *sp, int spitch,
++                                      const unsigned char *m, int c0, int c1, int r0, int r1)
++{
++  dp += (std::ptrdiff_t)r0 * dpitch;
++  sp += (std::ptrdiff_t)r0 * spitch;
++  m += r0 * 4;
++  for (int r = r0; r < r1; ++r, dp += dpitch, sp += spitch, m += 4)
++  {
++    for (int g = 0; g < 4; ++g)
++    {
++      const unsigned k = m[g];
++      const int x = g * 4;
++      if (!k || x + 4 <= c0 || x >= c1)
++        continue;
++      if (x >= c0 && x + 4 <= c1)
++      {
++        Uint32 v;
++        std::memcpy(&v, sp + x, 4);
++        if (k != 15)
++        {
++          Uint32 d;
++          std::memcpy(&d, dp + x, 4);
++          v |= d & _tile_keep[k];
++        }
++        std::memcpy(dp + x, &v, 4);
++      }
++      else
++      {
++        for (int i = 0; i < 4; ++i)
++          if ((k >> i & 1) && x + i >= c0 && x + i < c1)
++            dp[x + i] = sp[x + i];
++      }
++    }
++  }
++}
++
+ static inline bool _blit_indexed(SDL_Surface *dst, SDL_Surface *src,
+                                  SDL_Rect srcrect, SDL_Rect dstrect,
+                                  Uint8 colorkey, bool has_colorkey,
+@@ -8876,6 +8977,33 @@ void Renderer::drawTileFast(Surface *src, int dstx, int dsty, int srcx, int srcy
+         _tdc_done = true;
+       }
+     }
++    // DOS-PORT (patch 0344): tiles with transparent pixels or cut off by the
++    // edge. dstx/dsty/srcx/srcy are the caller's unclipped values.
++    if (!_tdc_done && srcx >= 0 && srcy >= 0 &&
++        srcx + TILE_W <= _tf_src->w && srcy + TILE_H <= _tf_src->h)
++    {
++      if (const unsigned char *_tm = src->tileMaskTable())
++      {
++        const int _bw = _dos_center_active ? 320 : _tf_dst->w;
++        const int _bh = _dos_center_active ? 240 : _tf_dst->h;
++        const int _c0 = dstx < 0 ? -dstx : 0, _c1 = dstx + TILE_W > _bw ? _bw - dstx : TILE_W;
++        const int _r0 = dsty < 0 ? -dsty : 0, _r1 = dsty + TILE_H > _bh ? _bh - dsty : TILE_H;
++        if (_c0 < _c1 && _r0 < _r1)
++        {
++          const int _ox = _dos_center_active ? _dos_center_ox : 0;
++          const int _oy = _dos_center_active ? _dos_center_oy : 0;
++          _tile_mask_copy_16(
++              (Uint8 *)_tf_dst->pixels + (std::ptrdiff_t)(dsty + _oy) * _tf_dst->pitch + dstx + _ox,
++              _tf_dst->pitch,
++              (const Uint8 *)_tf_src->pixels + (std::ptrdiff_t)srcy * _tf_src->pitch + srcx,
++              _tf_src->pitch,
++              _tm + ((srcy / TILE_H) * (_tf_src->w / TILE_W) + srcx / TILE_W) * 64,
++              _c0, _c1, _r0, _r1);
++        }
++        ++NXE::Diag::g_tile_mask_block;
++        _tdc_done = true;
++      }
++    }
+     if (!_tdc_done)
+     {
+       ++NXE::Diag::g_tdc_fallback_block;
+diff --git a/src/graphics/Surface.cpp b/src/graphics/Surface.cpp
+index 82d997c..23026bf 100644
+--- a/src/graphics/Surface.cpp
++++ b/src/graphics/Surface.cpp
+@@ -687,6 +687,21 @@ const unsigned char *Surface::opaqueTileTable()
+   return _opaque_tile_table;
+ }
+ 
++// DOS-PORT (patch 0344): lazily built, once per surface.
++const unsigned char *Surface::tileMaskTable()
++{
++  if (!_tile_mask_table_built)
++  {
++    _tile_mask_table_built = true;
++    if (tile_mask_copy_enabled() && _surface_cpu && _has_colorkey &&
++        _surface_cpu->format == SDL_PIXELFORMAT_INDEX8)
++    {
++      _tile_mask_table = build_tile_mask_table(_surface_cpu, (Uint8)_colorkey);
++    }
++  }
++  return _tile_mask_table;
++}
++
+ void Surface::cleanup()
+ {
+   if (_texture)
+@@ -713,6 +728,10 @@ void Surface::cleanup()
+   delete[] _opaque_tile_table;
+   _opaque_tile_table = nullptr;
+   _opaque_tile_table_built = false;
++  // DOS-PORT (patch 0344): same lifetime.
++  delete[] _tile_mask_table;
++  _tile_mask_table = nullptr;
++  _tile_mask_table_built = false;
+   _has_colorkey = false;
+   _colorkey = 0;
+ }
+diff --git a/src/graphics/Surface.h b/src/graphics/Surface.h
+index f6532ed..caea79f 100644
+--- a/src/graphics/Surface.h
++++ b/src/graphics/Surface.h
+@@ -92,6 +92,9 @@ public:
+     // dword-copy lever. Same lazy-build/cache shape as spanTable().
+     const unsigned char *opaqueTileTable();
+ 
++    // DOS-PORT (patch 0344): per-tile 4-pixel masks, same lazy build and lifetime.
++    const unsigned char *tileMaskTable();
++
+ private:
+   void cleanup();
+ 
+@@ -113,6 +116,8 @@ private:
+   // cleanup(), so a reloaded tilesheet rebuilds against the new pixels.
+   unsigned char *_opaque_tile_table = nullptr;
+   bool _opaque_tile_table_built = false;
++  unsigned char *_tile_mask_table = nullptr;  // patch 0344
++  bool _tile_mask_table_built = false;
+   bool _span_table_built = false;
+   int _width;
+   int _height;
+-- 
+2.47.3
+

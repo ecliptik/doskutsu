@@ -1,0 +1,187 @@
+From f7054a287c37b6263102a4b9b93b0b9657be9f22 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Tue, 22 Dec 2026 11:07:19 -0800
+Subject: [PATCH 343/346] perf patch 0343 -- no screen clear under a backdrop
+ that covers the screen
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/game.cpp | 23 ++++++++++++++-----
+ src/map.cpp  | 65 +++++++++++++++++++++++++++++++++++++++++++++++++---
+ src/map.h    |  2 ++
+ 3 files changed, 81 insertions(+), 9 deletions(-)
+
+diff --git a/src/game.cpp b/src/game.cpp
+index 557b552..571b1a8 100644
+--- a/src/game.cpp
++++ b/src/game.cpp
+@@ -774,6 +774,10 @@ static bool s_bg_skip_latched_this_frame = false;
+ // SDL_HINT_DOS_SINGLE_CLEAR=0 disables (strict "0" match, the project
+ // convention for default-ON levers).
+ static bool s_upstream_clear_elided_this_frame = false;
++// DOS-PORT (patch 0343): the backdrop repaints the whole screen this frame,
++// so neither the upstream clear nor DrawScene's runs. Reset every frame.
++static bool s_clear_covered_this_frame = false;
++static unsigned long s_clear_covered = 0;
+ static unsigned long s_single_clear_frames = 0;
+ static unsigned long s_single_clear_elided = 0;
+ 
+@@ -844,23 +848,29 @@ void Game::tick_render_submit(void)
+   // above tick_render_submit. Reset every frame so a stale true can never
+   // reach a DrawScene called from another dispatch.
+   s_upstream_clear_elided_this_frame = false;
++  s_clear_covered_this_frame = _tick_dispatch == TD_GM_NORMAL_SPLIT
++                               && !s_bg_skip_latched_this_frame
++                               && map_backdrop_covers_screen();
++  if (s_clear_covered_this_frame)
++    ++s_clear_covered;
+   if (_abl_single_clear() && _tick_dispatch == TD_GM_NORMAL_SPLIT)
+   {
+     ++s_single_clear_frames;
+-    if (!s_bg_skip_latched_this_frame
++    if (!s_bg_skip_latched_this_frame && !s_clear_covered_this_frame
+         && !(skip_redundant_clear_enabled() && map_clear_is_redundant()))
+     {
+       s_upstream_clear_elided_this_frame = true;
+       ++s_single_clear_elided;
+     }
+     if ((s_single_clear_frames % 1000) == 0)
+-      LOG_INFO("[single-clear n={} elided={}]", s_single_clear_frames,
+-               s_single_clear_elided);
++      LOG_INFO("[single-clear n={} elided={} covered={}]", s_single_clear_frames,
++               s_single_clear_elided, s_clear_covered);
+   }
+ 
+   {
+     NXE::Diag::ClearScreenTimer _cst;
+-    if (!s_bg_skip_latched_this_frame && !s_upstream_clear_elided_this_frame)
++    if (!s_bg_skip_latched_this_frame && !s_upstream_clear_elided_this_frame
++        && !s_clear_covered_this_frame)
+       Renderer::getInstance()->clearScreen(BLACK);
+   }
+ 
+@@ -1370,8 +1380,9 @@ void DrawScene(void)
+     // latched answer rather than re-evaluating -- and clear the whole box
+     // without the 0144 per-row LUT, exactly as the elided clear would have.
+     const bool _elided = s_upstream_clear_elided_this_frame;
+-    const bool _do_clear = _elided || (!bg_skip_unchanged &&
+-        !(skip_redundant_clear_enabled() && map_clear_is_redundant()));
++    const bool _do_clear = !s_clear_covered_this_frame && (
++        _elided || (!bg_skip_unchanged &&
++        !(skip_redundant_clear_enabled() && map_clear_is_redundant())));
+     g_backdrop_diag_clear_skipped = _do_clear ? 0 : 1;
+     if (_do_clear)
+     {
+diff --git a/src/map.cpp b/src/map.cpp
+index 40dbf42..39c284d 100644
+--- a/src/map.cpp
++++ b/src/map.cpp
+@@ -552,6 +552,14 @@ static bool _thrash_fullcover()
+   return v == 1;
+ }
+ 
++// DOS-PORT (patch 0343): the one place that says whether patch 0130's partial
++// backdrop blit is in use. map_draw_backdrop() and the clear predicates must
++// agree on it, or a clear is kept (or dropped) for rows nobody clips.
++static bool _backdrop_rows_clipped()
++{
++  return NXE::Diag::bg_subregion_active() && !_thrash_fullcover();
++}
++
+ // DOS-PORT (patch 0320): killswitch for placing the THRASH direct-to-window
+ // backdrop write inside the centred box. Default ON -- this is a correctness
+ // fix for a defect confirmed on hardware (Round Q, cells MQ0-MQ4), not a
+@@ -1166,7 +1174,7 @@ bool map_clear_is_redundant()
+   // backdrop may blit only rows [bg_top, bg_bot]. Skip the clear only
+   // when that range is the whole screen. bg_subregion disabled ->
+   // backdrop always blits full-screen -> clause passes.
+-  if (NXE::Diag::bg_subregion_active())
++  if (_backdrop_rows_clipped())
+   {
+     int bg_top = 0, bg_bot = 0;
+     // Same pre-draw computation patch 0130 runs inside
+@@ -1184,6 +1192,58 @@ bool map_clear_is_redundant()
+   return true;
+ }
+ 
++// DOS-PORT (patch 0343): true when map_draw_backdrop() will repaint every
++// pixel of the 320x240 screen this frame, so no clear is needed before it.
++//
++// map_clear_is_redundant() above asks the same question, but its row-range
++// clause still assumes patch 0130's partial backdrop blit. Since the
++// THRASH_FULLCOVER fix (default ON) the backdrop always draws all rows, so
++// that clause kept a clear alive that never showed: 2.2 ms a frame on a
++// Pentium OverDrive 83 (stack profile, 2026-12-22).
++//
++// The clear stays wherever the backdrop can leave a pixel alone:
++//   - it is not loaded yet, or is not drawn (flipacceltime)
++//   - it has transparent pixels (the water backdrop)
++//   - the camera is left of or above the map, which leaves a strip
++//   - map 74, which shifts the backdrop by 16 pixels
++//   - the layered backdrops, whose coverage is not guaranteed
++//   - the partial blit is back on (THRASH_FULLCOVER=0)
++// SDL_HINT_DOS_SKIP_COVERED_CLEAR=0 disables.
++bool map_backdrop_covers_screen()
++{
++  static const bool on = []() {
++    const char *e = std::getenv("SDL_HINT_DOS_SKIP_COVERED_CLEAR");
++    const bool v = !(e && e[0] == '0' && e[1] == 0);
++    LOG_INFO("map: skip-covered-clear lever {} (SDL_HINT_DOS_SKIP_COVERED_CLEAR=0 disables, "
++             "default ON; patch 0343)", v ? "ENABLED (default)" : "DISABLED");
++    return v;
++  }();
++  if (!on || flipacceltime != 0)
++    return false;
++  if (!backdrop[map.backdrop] || backdrop[map.backdrop]->hasColorkey())
++    return false;
++
++  switch (map.scrolltype)
++  {
++    case BK_HIDE:
++    case BK_HIDE2:
++    case BK_HIDE3:
++      return true;  // map_draw_backdrop fills the whole screen itself
++    case BK_FIXED:
++      break;
++    case BK_PARALLAX:
++    case BK_FOLLOWFG:
++      if (map.displayed_xscroll < 0 || map.displayed_yscroll < 0)
++        return false;
++      break;
++    default:
++      return false;
++  }
++  if (game.curmap == 74)
++    return false;
++  return !_backdrop_rows_clipped();
++}
++
+ // for FindObject--finding NPC's by ID2
+ Object *ID2Lookup[65536];
+ 
+@@ -2635,8 +2695,7 @@ void map_draw_backdrop(void)
+       // FIX-A covered the dominant thrash path, this completes it for the
+       // residual HIT path. Perf cost ~nil (the clip only "helped" the
+       // ~1-2% HIT frames; thrash dominates 98% and already full-covers).
+-      const bool bg_subregion_on =
+-          NXE::Diag::bg_subregion_active() && !_thrash_fullcover();
++      const bool bg_subregion_on = _backdrop_rows_clipped();
+       int bg_top = 0;
+       int bg_bot = r->screenHeight - 1;
+       bool bg_subregion_engaged = false;
+diff --git a/src/map.h b/src/map.h
+index 829a977..3adc196 100644
+--- a/src/map.h
++++ b/src/map.h
+@@ -167,6 +167,8 @@ void map_backdrop_invalidate_skip_state();
+ // is the cached killswitch (SDL_HINT_DOS_SKIP_REDUNDANT_CLEAR,
+ // default-ON since the wave-53 validation iter; strict-"0" to disable).
+ bool map_clear_is_redundant();
++// DOS-PORT (patch 0343): the backdrop repaints the whole screen this frame.
++bool map_backdrop_covers_screen();
+ bool skip_redundant_clear_enabled();
+ 
+ // DOS-PORT (patch 0182, v1.0.4 P1-DIAG2): set by game.cpp DrawScene at
+-- 
+2.47.3
+

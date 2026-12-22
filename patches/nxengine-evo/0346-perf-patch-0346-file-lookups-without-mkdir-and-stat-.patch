@@ -1,0 +1,97 @@
+From 414a154e257f023020c29a75d6541c5b68176c3f Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Tue, 22 Dec 2026 11:15:38 -0800
+Subject: [PATCH 346/346] perf patch 0346 -- file lookups without mkdir and
+ stat on DOS
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/ResourceManager.cpp | 51 +++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 51 insertions(+)
+
+diff --git a/src/ResourceManager.cpp b/src/ResourceManager.cpp
+index 0051eb6..a2b3a5d 100644
+--- a/src/ResourceManager.cpp
++++ b/src/ResourceManager.cpp
+@@ -23,8 +23,47 @@
+ 
+ #include <json.hpp>
+ 
++#if defined(__DJGPP__)
++#include <unistd.h>
++#include <cstdlib>
++#include <map>
++// DOS-PORT (patch 0346): cheap file lookup on DOS.
++//
++// Every getPath() call asked SDL for the save folder, which runs mkdir() each
++// time, and then ran stat() on each possible place of the file. DJGPP's stat()
++// also works out inode, link and time details, which costs several DOS calls. A room
++// change looks up seven small files; on a Pentium OverDrive 83 each took 17 to
++// 37 ms, nearly independent of its size.
++//
++// Now the save folder is asked for once, access() replaces stat(), and a place
++// whose folder does not exist is asked for once, not once per file.
++// SDL_HINT_DOS_FAST_LOOKUP=0 disables.
++static bool _fast_lookup()
++{
++  static const bool v = []() {
++    const char *e = std::getenv("SDL_HINT_DOS_FAST_LOOKUP");
++    return !(e && e[0] == '0' && e[1] == 0);
++  }();
++  return v;
++}
++
++// dir ends in '/'. The game never creates these folders while it runs.
++static bool _dir_known(const std::string &dir)
++{
++  static std::map<std::string, bool> seen;
++  auto it = seen.find(dir);
++  if (it == seen.end())
++    it = seen.emplace(dir, access(dir.substr(0, dir.size() - 1).c_str(), F_OK) == 0).first;
++  return it->second;
++}
++#endif
++
+ bool ResourceManager::fileExists(const std::string &filename)
+ {
++#if defined(__DJGPP__)
++  if (_fast_lookup() && !filename.empty() && filename.back() != '/')
++    return access(filename.c_str(), F_OK) == 0;
++#endif
+ #if defined(__unix__) || defined(__APPLE__) || defined(__HAIKU__) || defined(__VITA__) || defined(__SWITCH__) || defined(__DJGPP__)
+   struct stat st;
+ 
+@@ -75,11 +114,19 @@ std::string ResourceManager::getUserPrefPath()
+ #if defined(__SWITCH__)
+   return std::string("/switch/nxengine/");
+ #else
++#if defined(__DJGPP__)
++  static std::string known;  // patch 0346
++  if (_fast_lookup() && !known.empty())
++    return known;
++#endif
+   char *path = SDL_GetPrefPath(NULL, "nxengine");
+   if (NULL != path)
+   {
+     std::string strpath(path);
+     SDL_free(path);
++#if defined(__DJGPP__)
++    known = strpath;
++#endif
+     return strpath;
+   }
+ 
+@@ -142,6 +189,10 @@ std::string ResourceManager::getPath(const std::string &filename, bool localized
+ 
+   for (auto &_tryPath: _paths)
+   {
++#if defined(__DJGPP__)
++    if (_fast_lookup() && !_dir_known(_tryPath.substr(0, _tryPath.size() - filename.size())))
++      continue;
++#endif
+     if (fileExists(_tryPath))
+       return _tryPath;
+   }
+-- 
+2.47.3
+
