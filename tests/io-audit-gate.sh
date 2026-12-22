@@ -63,7 +63,7 @@ esac
 ENV_ARGS=( -c 'SET SDL_HINT_DOS_IO_AUDIT=1' )
 (( REGRESS )) && ENV_ARGS+=( -c 'SET SDL_HINT_DOS_SKIP_SHEET_FLUSH=0' )
 
-pkill -x dosbox-x 2>/dev/null; sleep 2
+dbx_kill_conf "$CONF"; sleep 2   # only our own: other sessions run DOSBox-X here too
 rm -f "$STAGE/LOGS/DEBUG.LOG" "$STAGE/DEBUG.LOG" "$STAGE/debug.log" 2>/dev/null
 
 dosbox-x -conf "$CONF" -nopromptfolder \
@@ -75,10 +75,12 @@ dosbox-x -conf "$CONF" -nopromptfolder \
   -c 'SET DOS_PORT_LOG_VERBOSE=1' \
   "${ENV_ARGS[@]}" \
   -c "C:" -c "DOSKUTSU.EXE" >/tmp/io-audit-gate-launcher.log 2>&1 &
+DBX=$!
 
-for _ in $(seq 1 20); do pgrep -x dosbox-x >/dev/null && break; sleep 0.5; done
-pgrep -x dosbox-x >/dev/null || { echo "[io-gate] FAIL: dosbox-x did not start"; exit 4; }
-for _ in $(seq 1 10); do xdotool search --name DOSBox windowactivate --sync 2>/dev/null && break; sleep 0.5; done
+sleep 3
+kill -0 "$DBX" 2>/dev/null || { echo "[io-gate] FAIL: dosbox-x did not start"; exit 4; }
+for _ in $(seq 1 10); do { xdotool search --name DOSBox windowactivate --sync 2>/dev/null ||
+  xdotool search --name DOSBox windowfocus 2>/dev/null; } && break; sleep 0.5; done
 
 key()  { xdotool key --delay 80 "$1"; }
 hold() { xdotool keydown "$1"; sleep "$2"; xdotool keyup "$1"; }
