@@ -531,6 +531,9 @@ BANNER_REGEX=(
   "dos_port_dbg: buffered from here \\(SDL/0128\\)"
   "log: buffered from here \\(patch 0333\\)"
   "mode-change key handover: (ENABLED \\(default\\)|DISABLED \\(killswitch\\))"
+  "hit-shake fixed-timestep: (ENABLED|DISABLED)"
+  "catch-up stops at a stage change: (ENABLED|DISABLED)"
+  "room-name fixed-timestep: (ENABLED|DISABLED)"
 )
 BANNER_SEVERITY=(
   "forbidden"
@@ -696,6 +699,9 @@ BANNER_SEVERITY=(
   "required"
   "required"
   "required"
+  "optional"
+  "optional"
+  "optional"
   "optional"
   "optional"
   "optional"
@@ -877,6 +883,9 @@ BANNER_LABEL=(
   "SDL/0128 buffered backend log (optional -- logged once at the first stage-load flush point; absent under DOS_PORT_LOG_SYNC=1 or if no stage loads)"
   "0333 buffered engine log (optional -- LOG_INFO at the first stage-load flush point, so only at INFO level (tagged or verbose); absent under DOS_PORT_LOG_SYNC=1)"
   "0339 mode-change key handover (optional -- LOG_INFO the first time play leaves GM_NORMAL (inventory, map system), so only at INFO level and only if such a screen opens)"
+  "0335 hit-shake timer in logic ticks (optional -- LOG_INFO at the first gameplay tick, INFO level only)"
+  "0336 catch-up stops at a stage change (optional -- LOG_INFO at the first door reached during play, INFO level only)"
+  "0337 room-name overlay in logic ticks (optional -- LOG_INFO the first time a room name shows during play, INFO level only)"
 )
 
 if [[ "$SKIP_GATE" == "1" ]]; then

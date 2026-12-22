@@ -1,0 +1,325 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Mon, 21 Dec 2026 17:45:17 -0800
+Subject: [PATCH 338/338] perf patch 0338 -- per-tick game-state recorder for
+ replay checks
+
+Why DOS needs this: a replay on a 486 has to give the same game as the
+same replay in DOSBox-X, and the 25-tick position trace cannot show it:
+a run can match every sampled position while enemy state differs.
+
+DOS_PORT_TAS_STATEHASH=FILE keeps one 68-byte record per logic tick in
+RAM and writes the file at exit. Off by default; when unset the hook
+returns at its first test. No game state is changed by recording.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/common/misc.cpp |   3 +
+ src/main.cpp        |  13 +++
+ src/statehash.cpp   | 224 ++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 240 insertions(+)
+ create mode 100644 src/statehash.cpp
+
+diff --git a/src/common/misc.cpp b/src/common/misc.cpp
+index 7d702a0..d7c6c9d 100644
+--- a/src/common/misc.cpp
++++ b/src/common/misc.cpp
+@@ -501,3 +501,6 @@ std::string narrow(const std::string &str)
+   return str;
+ }
+ #endif
++
++// patch 0338: read-only view of the RNG state for the replay state recorder.
++uint32_t getseed() { return seed; }
+diff --git a/src/main.cpp b/src/main.cpp
+index 44578c8..565a7ff 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -194,6 +194,11 @@ static int g_tick_count = 0;
+ // per-stage fps use, so a dispatch can be pinned to a stage.
+ extern "C" int doskutsu_logic_tick(void) { return g_tick_count; }
+ 
++// patch 0338: replay state recorder (statehash.cpp).
++void statehash_tick(int tick);
++void statehash_flush();
++bool statehash_at_draw();
++
+ // patch 0319: implemented in graphics/Renderer.cpp alongside the dump itself.
+ extern "C" void doskutsu_shot_report_unfired(void);
+ 
+@@ -498,6 +503,7 @@ static inline void run_tick()
+   {
+     game.tick();
+     tas_trace_emit(tick_count, inputs, INPUT_COUNT);
++    statehash_tick(tick_count);
+ 
+     if (freezeframe)
+     {
+@@ -993,6 +999,8 @@ static void run_tick_fixed(void)
+     TAS::apply_input((uint32_t)++g_tick_count, inputs, INPUT_COUNT);
+     game.tick_state();
+     tas_trace_emit(g_tick_count, inputs, INPUT_COUNT);
++    if (!statehash_at_draw())
++      statehash_tick(g_tick_count);
+     accum_ns = 0;
+     last_ns  = now_ns;
+   }
+@@ -1125,6 +1133,8 @@ static void run_tick_fixed(void)
+       TAS::apply_input((uint32_t)++g_tick_count, inputs, INPUT_COUNT);
+       game.tick_state();
+       tas_trace_emit(g_tick_count, inputs, INPUT_COUNT);
++      if (!statehash_at_draw())
++        statehash_tick(g_tick_count);
+       accum_ns -= TICK_NS;
+       ++n;
+     }
+@@ -1164,6 +1174,8 @@ static void run_tick_fixed(void)
+   // pre-0164.
+   TICKPUMP();
+   game.tick_render_submit();
++  if (statehash_at_draw()) // patch 0338
++    statehash_tick(g_tick_count);
+ 
+   if (settings->show_fps)
+     update_fps();
+@@ -3215,6 +3227,7 @@ shutdown:;
+   // absence is indistinguishable from never having been asked for.
+   doskutsu_shot_report_unfired();
+ 
++  statehash_flush(); // patch 0338
+   TAS::shutdown();
+ 
+   dos_port_dbg_log("engine-shutdown[8/8]: pre-SDL_Quit");
+diff --git a/src/statehash.cpp b/src/statehash.cpp
+new file mode 100644
+index 0000000..061d1c1
+--- /dev/null
++++ b/src/statehash.cpp
+@@ -0,0 +1,224 @@
++// DOS-PORT (patch 0338): per-logic-tick game-state recorder for replay checks.
++//   DOS_PORT_TAS_STATEHASH=FILE   one 17-word binary record per logic tick, kept
++//                                 in RAM and written at exit. Unset = off.
++//   DOS_PORT_TAS_STATEDUMP=A-B    also write every field as text for ticks A..B
++//                                 to STATE.TXT.
++//   DOS_PORT_TAS_STATEPHASE=draw  record after the frame is drawn, not after the
++//                                 tick. Only for runs held at one tick per frame
++//                                 (SDL_HINT_DOS_TAS_FT_GUARD=1), to compare
++//                                 per-tick steps with per-frame ones.
++// Words: tick, mode|paused|map, RNG seed, input mask, player x, player y,
++// object count|hp, then checksums: player, objects, carets, scroll, tiles,
++// flags, script, misc, aivar, and one for fields only drawing code reads.
++// Fields are visited one by one; pointers become list positions, not addresses.
++#include "ObjManager.h"
++#include "caret.h"
++#include "common/misc.h"
++#include "game.h"
++#include "input.h"
++#include "map.h"
++#include "player.h"
++#include "screeneffect.h"
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++extern Object *firstobject;
++extern Caret *firstcaret;
++uint32_t getseed();
++
++namespace
++{
++enum { H_PLAYER, H_OBJ, H_CARET, H_SCROLL, H_TILES, H_FLAGS, H_SCRIPT, H_MISC, H_AIVAR, H_PTR, H_N };
++const char *hname[H_N] = {"player", "obj", "caret", "scroll", "tiles", "flags", "script", "misc", "aivar", "cosmetic"};
++int g_on = -1;
++const char *g_path;
++int g_dump_a = 1, g_dump_b = 0;
++FILE *g_txt;
++std::vector<uint32_t> g_buf;
++uint32_t g_h[H_N];
++bool g_text;
++
++inline void put(int c, const char *name, uint32_t v)
++{
++  g_h[c] = (g_h[c] ^ v) * 16777619u;
++  g_h[c] ^= g_h[c] >> 15;
++  if (g_text && g_txt)
++    std::fprintf(g_txt, " %s.%s=%ld", hname[c], name, (long)(int32_t)v);
++}
++#define P(C, O, F) put(C, #F, (uint32_t)(O)->F)
++
++uint32_t objidx(const Object *t)
++{
++  if (!t) return 0;
++  uint32_t i = 1;
++  for (Object *o = firstobject; o; o = o->next, ++i)
++    if (o == t) return i;
++  return 0xFFFFu; // points at something no longer in the list
++}
++
++void hash_object(int c, Object *o)
++{
++  P(c, o, type); P(c, o, sprite); P(c, o, frame); P(c, o, x); P(c, o, y);
++  P(c, o, xinertia); P(c, o, yinertia); P(c, o, dir); P(c, o, hp); P(c, o, damaged);
++  P(c, o, damage); P(c, o, state); P(c, o, substate); P(c, o, dirparam); P(c, o, smushdamage);
++  P(c, o, shaketime); P(c, o, DamageWaiting); P(c, o, clip_enable);
++  P(c, o, timer); P(c, o, timer2); P(c, o, timer3); P(c, o, animtimer); P(c, o, animframe);
++  P(c, o, blinktimer); P(c, o, xmark); P(c, o, ymark); P(c, o, xmark2); P(c, o, ymark2);
++  P(c, o, angle); P(c, o, angleoffset); P(c, o, speed); P(c, o, savedhp); P(c, o, flags);
++  P(c, o, nxflags); P(c, o, id1); P(c, o, id2); P(c, o, onscreen); P(c, o, invisible);
++  P(c, o, blockr); P(c, o, blockl); P(c, o, blocku); P(c, o, blockd);
++  P(c, o, lastblockr); P(c, o, lastblockl); P(c, o, lastblocku); P(c, o, lastblockd);
++  P(c, o, deleted);
++  put(c, "linked", objidx(o->linkedobject));
++  put(H_PTR, "whohit", objidx(o->whohit));
++}
++} // namespace
++
++void statehash_tick(int tick)
++{
++  if (g_on < 0)
++  {
++    g_path = std::getenv("DOS_PORT_TAS_STATEHASH");
++    g_on   = (g_path && g_path[0]) ? 1 : 0;
++    const char *d = std::getenv("DOS_PORT_TAS_STATEDUMP");
++    if (g_on && d && std::sscanf(d, "%d-%d", &g_dump_a, &g_dump_b) == 2)
++      g_txt = std::fopen("STATE.TXT", "w");
++    if (g_on) g_buf.reserve(16 * 12000);
++  }
++  if (!g_on) return;
++  // A frame that ran no tick (the first one after a stage load) can call in again.
++  static int last = -1;
++  if (tick == last) return;
++  last = tick;
++  g_text = g_txt && tick >= g_dump_a && tick <= g_dump_b;
++  if (g_text) std::fprintf(g_txt, "T %d mode=%d map=%d seed=%lu\n", tick, game.mode, game.curmap, (unsigned long)getseed());
++  for (int i = 0; i < H_N; ++i) g_h[i] = 2166136261u;
++
++  uint32_t mask = 0;
++  for (int i = 0; i < INPUT_COUNT && i < 32; ++i) if (inputs[i]) mask |= 1u << i;
++
++  if (Player *p = player)
++  {
++    hash_object(H_PLAYER, p);
++    const int c = H_PLAYER;
++    P(c, p, fallspeed); P(c, p, walkspeed); P(c, p, fallaccel); P(c, p, jumpfallaccel);
++    P(c, p, walkaccel); P(c, p, jumpwalkaccel); P(c, p, decelspeed); P(c, p, jumpvelocity);
++    P(c, p, touchattr); P(c, p, airleft); P(c, p, airshowtimer); P(c, p, walking); P(c, p, lastwalking);
++    P(c, p, walkanimframe); P(c, p, walkanimtimer); P(c, p, jumping); P(c, p, look);
++    P(c, p, lookscroll); P(c, p, lookscroll_timer); P(c, p, inputs_locked); P(c, p, dead); P(c, p, hide);
++    P(c, p, drowned); P(c, p, disabled); P(c, p, lookaway);
++    for (int i = 0; i < p->ninventory && i < MAX_INVENTORY; ++i) put(c, "inv", p->inventory[i]);
++    P(c, p, ninventory); put(c, "riding", objidx(p->riding)); P(c, p, movementmode);
++    P(c, p, boosterfuel); P(c, p, booststate); P(c, p, lastbooststate); P(c, p, hitwhileboosting);
++    for (int i = 0; i < WPN_COUNT; ++i)
++    {
++      Weapon *w = &p->weapons[i];
++      if (!w->hasWeapon) continue;
++      put(c, "wpn", i); P(c, w, xp); P(c, w, level); P(c, w, ammo); P(c, w, maxammo);
++      P(c, w, firetimer); P(c, w, rechargetimer); P(c, w, chargetimer);
++    }
++    P(c, p, curWeapon); P(c, p, maxHealth); P(c, p, hurt_time); P(c, p, hurt_flash_state);
++    P(c, p, equipmask); P(c, p, fire_limit); P(c, p, auto_fire_limit);
++    for (int i = 0; i < INPUT_COUNT; ++i) if (pinputs[i]) put(c, "pinput", i + 1);
++  }
++
++  if (g_text) std::fprintf(g_txt, "\n");
++  uint32_t n = 0;
++  for (Object *o = firstobject; o; o = o->next)
++  {
++    if (o == player) continue;
++    ++n;
++    hash_object(H_OBJ, o);
++    uint32_t w[16];
++    size_t sz = sizeof(o->curly) > sizeof(o->shot) ? sizeof(o->curly) : sizeof(o->shot);
++    std::memcpy(w, &o->shot, sz);
++    for (size_t i = 0; i < sz / 4; ++i)
++    {
++      uint32_t v = w[i];
++      if (v > 0x10000u)
++      {
++        uint32_t k = objidx((const Object *)(uintptr_t)v);
++        if (k != 0xFFFFu) v = 0x80000000u | k;
++      }
++      put(H_AIVAR, "w", v);
++    }
++    if (g_text) std::fprintf(g_txt, "\n");
++  }
++  put(H_OBJ, "count", n);
++
++  for (Caret *k = firstcaret; k; k = k->next)
++  {
++    const int c = H_CARET;
++    P(c, k, x); P(c, k, y); P(c, k, xinertia); P(c, k, yinertia); P(c, k, sprite); P(c, k, frame);
++    P(c, k, state); P(c, k, effecttype); P(c, k, timer); P(c, k, timer2); P(c, k, animtimer); P(c, k, deleted);
++  }
++
++  stMap *m = &map;
++  P(H_SCROLL, m, displayed_xscroll); P(H_SCROLL, m, displayed_yscroll);
++  P(H_SCROLL, m, real_xscroll); P(H_SCROLL, m, real_yscroll); P(H_SCROLL, m, phase_adj);
++  P(H_SCROLL, m, target_x); P(H_SCROLL, m, target_y); P(H_SCROLL, m, scrollcenter_x);
++  P(H_SCROLL, m, scrollcenter_y); P(H_SCROLL, m, scrollspeed); P(H_SCROLL, m, scroll_locked);
++  put(H_SCROLL, "focus", objidx(m->focus.target)); put(H_SCROLL, "hasfocus", m->focus.has_target);
++
++  {
++    const bool t = g_text; g_text = false;
++    for (int x = 0; x < m->xsize && x < MAP_MAXSIZEX; ++x)
++      for (int y = 0; y < m->ysize && y < MAP_MAXSIZEY; y += 4)
++      {
++        uint32_t v; std::memcpy(&v, &m->tiles[x][y], 4); put(H_TILES, "t", v);
++      }
++    for (int i = 0; i + 4 <= NUM_GAMEFLAGS; i += 4)
++    {
++      uint32_t v; std::memcpy(&v, &game.flags[i], 4);
++      if (v) { put(H_FLAGS, "f", i); put(H_FLAGS, "f", v); }
++      std::memcpy(&v, &game.skipflags[i], 4);
++      if (v) { put(H_FLAGS, "s", i); put(H_FLAGS, "s", v); }
++    }
++    g_text = t;
++  }
++  P(H_MISC, m, wlforcestate); P(H_MISC, m, wlstate); P(H_PTR, m, motionpos); P(H_PTR, m, parscroll_x);
++
++  if (game.tsc)
++  {
++    ScriptInstance *s = game.tsc->GetCurrentScriptInstance();
++    if (s && s->running)
++    {
++      const int c = H_SCRIPT;
++      P(c, s, ip); P(c, s, scriptno); P(c, s, pageno); P(c, s, delaytimer); P(c, s, waitforkey);
++      P(c, s, nod_delay); P(c, s, ynj_jump); P(c, s, wait_standing);
++    }
++  }
++  Game *g = &game;
++  P(H_MISC, g, frozen); P(H_MISC, g, showmapnametime); P(H_MISC, g, counter); P(H_MISC, g, quaketime);
++  P(H_MISC, g, megaquaketime); P(H_MISC, g, switchstage.mapno); P(H_MISC, g, switchstage.eventonentry);
++  P(H_MISC, g, curlytarget.timeleft); P(H_MISC, g, bossbar.starting_hp); P(H_MISC, g, bossbar.defeated);
++  put(H_MISC, "boss", objidx(g->bossbar.object)); put(H_MISC, "fade", fade.getstate());
++  if (g_text) std::fprintf(g_txt, "\n");
++
++  const uint32_t rec[7] = {(uint32_t)tick, (uint32_t)(game.mode & 0xff) | (uint32_t)(game.paused & 0xff) << 8 | (uint32_t)game.curmap << 16,
++                           getseed(), mask, player ? (uint32_t)player->x : 0, player ? (uint32_t)player->y : 0,
++                           (n & 0xffff) | (uint32_t)(player ? player->hp : 0) << 16};
++  g_buf.insert(g_buf.end(), rec, rec + 7);
++  g_buf.insert(g_buf.end(), g_h, g_h + H_N);
++}
++
++bool statehash_at_draw()
++{
++  static int d = -1;
++  if (d < 0)
++  {
++    const char *e = std::getenv("DOS_PORT_TAS_STATEPHASE");
++    d             = e && e[0] == 'd' ? 1 : 0;
++  }
++  return d == 1;
++}
++
++void statehash_flush()
++{
++  if (g_on != 1) return;
++  if (FILE *f = std::fopen(g_path, "wb")) { std::fwrite(g_buf.data(), 4, g_buf.size(), f); std::fclose(f); }
++  if (g_txt) std::fclose(g_txt);
++  g_on = 0;
++}
+-- 
+2.47.3
+

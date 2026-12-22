@@ -54,13 +54,12 @@ records the open + the end: `tas: record opened ...` / `tas: replay opened ...` 
 
 ### Determinism model
 
-Replay reproduces a run exactly because three things are pinned:
+Replay reproduces a run exactly because four things are pinned:
 
 1. FIXED LOGIC RATE. The game logic runs at `GAME_FPS = 50` Hz. The fixed-timestep
    accumulator advances logic ticks at exactly 50 Hz DECOUPLED from render speed
-   (catch-up ticks when render lags), so the tick stream -- and therefore replay
-   timing -- is independent of how fast the machine renders. A recording made on a fast
-   PC replays the same on a slow 486.
+   (catch-up ticks when render lags), so the tick stream is independent of how fast
+   the machine renders. That alone is not enough: see 4.
 
 2. SEEDED RNG. `getrand()` is the classic MSVC linear-congruential generator
    (`seed = seed*214013 + 2531011; return (seed >> 16) & 0x7fff`). On replay the base
@@ -73,6 +72,23 @@ Replay reproduces a run exactly because three things are pinned:
    reproducible from its own entry -- which is what lets a per-stage segment (below) be
    replayed independently. (When TAS is not active, no re-seed happens and the RNG
    stream is byte-identical to a normal run.)
+
+4. NO GAME STATE COUNTED IN DRAWN FRAMES. Up to 1.8.2 three things were, so a replay
+   recorded at one speed could go another way at a different one: the enemy hit timer
+   (nx 0335), up to four extra ticks in the old room after a door (nx 0336) and the
+   room-name timer (nx 0337). All three now follow the logic ticks. Killswitches
+   (strict "0"): `SDL_HINT_DOS_SHAKE_FT`, `SDL_HINT_DOS_CATCHUP_STAGE_STOP`,
+   `SDL_HINT_DOS_MAPNAME_FT`.
+
+### Checking that two replays match
+
+`DOS_PORT_TAS_STATEHASH=FILE.BIN` (nx 0338) records 17 words of game state for every
+logic tick and writes them at exit. Two runs of the same reel on the same build must
+give the same file, apart from the last word (cosmetic: on-screen effects only). This
+is the check to use; the 25-tick position trace can match while enemy state differs.
+
+Covered so far: six reels in DOSBox-X at several speeds, and two of them on a 486DX2-66
+against the DOSBox-X result. Boss fights, water and the endings are not covered yet.
 
 ### Warp integration + auto-start
 

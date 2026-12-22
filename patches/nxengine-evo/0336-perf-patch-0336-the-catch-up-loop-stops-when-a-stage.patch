@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Mon, 21 Dec 2026 17:45:17 -0800
+Subject: [PATCH 336/338] perf patch 0336 -- the catch-up loop stops when a
+ stage change is pending
+
+Why DOS needs this: gameloop() handles game.switchstage between frames,
+but run_tick_fixed()'s catch-up loop left only on a mode change or a
+pause. On a slow machine it ran up to four more ticks in the old room
+after a door had triggered, which consumed random numbers and shifted
+everything after it (first at tick 297 of the QA reel, its first door).
+
+Killswitch: SDL_HINT_DOS_CATCHUP_STAGE_STOP=0.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/game.cpp | 16 ++++++++++++++++
+ src/game.h   |  1 +
+ src/main.cpp |  5 ++++-
+ 3 files changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/src/game.cpp b/src/game.cpp
+index a028704..36b63f3 100644
+--- a/src/game.cpp
++++ b/src/game.cpp
+@@ -487,6 +487,22 @@ bool ft_split_draw_active()
+   return fixed_timestep_active() && game._tick_dispatch == Game::TD_GM_NORMAL_SPLIT;
+ }
+ 
++// DOS-PORT (patch 0336): leave the catch-up loop once a stage change is pending.
++// gameloop() acts on switchstage.mapno between frames, so a slow frame ran up to
++// MAX_CATCHUP-1 further ticks in the old room after a door had triggered.
++// Strict-"0" killswitch: SDL_HINT_DOS_CATCHUP_STAGE_STOP=0.
++static int g_catchup_stage_stop = -1; // -1 undecided / 0 off / 1 on
++bool catchup_stage_stop_active()
++{
++  if (g_catchup_stage_stop < 0)
++  {
++    const char *e = std::getenv("SDL_HINT_DOS_CATCHUP_STAGE_STOP");
++    g_catchup_stage_stop = (e && e[0] == '0' && e[1] == '\0') ? 0 : 1;
++    LOG_INFO("catch-up stops at a stage change: {}", g_catchup_stage_stop ? "ENABLED (default)" : "DISABLED (killswitch; old room keeps ticking)");
++  }
++  return g_catchup_stage_stop == 1;
++}
++
+ // DOS-PORT (patch 0224, small-polish item 3): killswitch for the menu
+ // slide-in fixed-timestep fix. The teleporter (StageSelect "- WARP -"
+ // banner, fWarpY) and the save/load screen (SaveSelect character pic,
+diff --git a/src/game.h b/src/game.h
+index d2c0039..12643b5 100644
+--- a/src/game.h
++++ b/src/game.h
+@@ -256,6 +256,7 @@ void game_tick_normal_render(void);
+ bool fixed_timestep_active();
+ bool ft_split_draw_active();   // patch 0335
+ bool shake_ft_active();        // patch 0335
++bool catchup_stage_stop_active(); // patch 0336
+ bool menu_slide_ft_active(); // patch 0224: menu slide-in 50 Hz fix killswitch
+ 
+ void AssignExtraSprites(void);
+diff --git a/src/main.cpp b/src/main.cpp
+index d831828..44578c8 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -1114,8 +1114,11 @@ static void run_tick_fixed(void)
+     // below -- so a TD_OTHER OnTick reached when a catch-up tick_state
+     // transitioned mode still sees real justpushed() edges (not the
+     // all-false a post-tick_state memcpy would produce).
++    //
++    // patch 0336: a pending stage change also ends the loop.
+     while (accum_ns >= TICK_NS && n < MAX_CATCHUP
+-           && game.mode == GM_NORMAL && !game.paused)
++           && game.mode == GM_NORMAL && !game.paused
++           && !(game.switchstage.mapno >= 0 && catchup_stage_stop_active()))
+     {
+       memcpy(lastinputs, inputs, sizeof(lastinputs));
+       input_poll();
+-- 
+2.47.3
+

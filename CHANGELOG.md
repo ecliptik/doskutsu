@@ -5,6 +5,24 @@ All notable changes to DOSKUTSU are documented here. Format follows [Keep a Chan
 Per-wave performance detail, measurement logs, and analysis live in the project's
 internal docs and git history; this file keeps the user-facing summary.
 
+## [Unreleased]
+
+### Fixed
+
+- **Three timers no longer depend on the machine's speed.** On a slow PC,
+  enemies stayed in their "just hit" state too long, the old room ran for
+  up to four more steps after you entered a door, and the room name stayed
+  up for longer than its 2.4 seconds. All three now follow the game's
+  fixed 50 steps a second. On a machine that draws all 50 frames a second
+  nothing changes.
+  `SDL_HINT_DOS_SHAKE_FT=0`, `SDL_HINT_DOS_CATCHUP_STAGE_STOP=0` and
+  `SDL_HINT_DOS_MAPNAME_FT=0` bring back the old behaviour, one by one.
+
+### Added
+
+- `DOS_PORT_TAS_STATEHASH=FILE` records the game state at every step, to
+  check that two replays of the same input really match. Off by default.
+
 ## [1.8.2] - 2026-12-21
 
 Fixes the inventory screen. Nothing else about the game changes.

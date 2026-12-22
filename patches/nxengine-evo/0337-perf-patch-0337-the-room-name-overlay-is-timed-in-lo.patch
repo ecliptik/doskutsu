@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Mon, 21 Dec 2026 17:45:17 -0800
+Subject: [PATCH 337/338] perf patch 0337 -- the room-name overlay is timed in
+ logic ticks
+
+Why DOS needs this: game.showmapnametime was counted down in
+map_draw_map_name(), once per displayed frame, so a slow machine left the
+room name up for several times its authored 2.4 seconds. Display only,
+but it is game state, so a replay's state differed by machine speed.
+
+Killswitch: SDL_HINT_DOS_MAPNAME_FT=0.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/game.cpp | 18 ++++++++++++++++++
+ src/game.h   |  1 +
+ src/map.cpp  |  4 +++-
+ 3 files changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/src/game.cpp b/src/game.cpp
+index 36b63f3..557b552 100644
+--- a/src/game.cpp
++++ b/src/game.cpp
+@@ -503,6 +503,21 @@ bool catchup_stage_stop_active()
+   return g_catchup_stage_stop == 1;
+ }
+ 
++// DOS-PORT (patch 0337): the room-name overlay is timed in logic ticks. It was
++// counted down where it is drawn, so 120 ticks (2.4 s) became 120 displayed
++// frames. Display only. Strict-"0" killswitch: SDL_HINT_DOS_MAPNAME_FT=0.
++static int g_mapname_ft = -1; // -1 undecided / 0 off / 1 on
++bool mapname_ft_active()
++{
++  if (g_mapname_ft < 0)
++  {
++    const char *e = std::getenv("SDL_HINT_DOS_MAPNAME_FT");
++    g_mapname_ft = (e && e[0] == '0' && e[1] == '\0') ? 0 : 1;
++    LOG_INFO("room-name fixed-timestep: {}", g_mapname_ft ? "ENABLED (default)" : "DISABLED (killswitch; counts displayed frames)");
++  }
++  return g_mapname_ft == 1;
++}
++
+ // DOS-PORT (patch 0224, small-polish item 3): killswitch for the menu
+ // slide-in fixed-timestep fix. The teleporter (StageSelect "- WARP -"
+ // banner, fWarpY) and the save/load screen (SaveSelect character pic,
+@@ -612,6 +627,9 @@ void Game::tick_state(void)
+       _tick_dispatch = TD_GM_NORMAL_SPLIT;
+       NXE::Diag::ModeTickStateTimer _mtst;
+       game_tick_normal_state();
++      // patch 0337: see mapname_ft_active().
++      if (game.showmapnametime && fixed_timestep_active() && mapname_ft_active())
++        game.showmapnametime--;
+       // patch 0335: see shake_ft_active().
+       if (fixed_timestep_active() && shake_ft_active())
+         for (Object *o = lowestobject; o != NULL; o = o->higher)
+diff --git a/src/game.h b/src/game.h
+index 12643b5..ebaeb93 100644
+--- a/src/game.h
++++ b/src/game.h
+@@ -257,6 +257,7 @@ bool fixed_timestep_active();
+ bool ft_split_draw_active();   // patch 0335
+ bool shake_ft_active();        // patch 0335
+ bool catchup_stage_stop_active(); // patch 0336
++bool mapname_ft_active();      // patch 0337
+ bool menu_slide_ft_active(); // patch 0224: menu slide-in 50 Hz fix killswitch
+ 
+ void AssignExtraSprites(void);
+diff --git a/src/map.cpp b/src/map.cpp
+index 53d0d52..40dbf42 100644
+--- a/src/map.cpp
++++ b/src/map.cpp
+@@ -4671,7 +4671,9 @@ void map_draw_map_name(void)
+   if (game.showmapnametime)
+   {
+     Renderer::getInstance()->font.draw(game.mapname_x, 84, map_get_stage_name(game.curmap), 0xFFFFFF, true);
+-    game.showmapnametime--;
++    // patch 0337: under the fixed-timestep split the logic tick did this.
++    if (!(ft_split_draw_active() && mapname_ft_active()))
++      game.showmapnametime--;
+   }
+ }
+ 
+-- 
+2.47.3
+

@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Mon, 21 Dec 2026 17:45:17 -0800
+Subject: [PATCH 335/338] perf patch 0335 -- hit-shake timer counts logic
+ ticks, not displayed frames
+
+Why DOS needs this: Object::shaketime and DamageWaiting are read by enemy
+logic but were counted down in DrawScene, once per displayed frame. A 486
+runs several 50 Hz logic ticks per displayed frame, so enemies stayed in
+the hit state for longer than authored, and a replay recorded at one
+speed diverged at another (first at tick 390 of a combat reel).
+
+The step moves to the end of each GM_NORMAL logic tick under
+FIXED_TIMESTEP. FT=0 and the other modes are unchanged.
+Killswitch: SDL_HINT_DOS_SHAKE_FT=0.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/game.cpp | 63 +++++++++++++++++++++++++++++++++++++++++++---------
+ src/game.h   |  2 ++
+ 2 files changed, 54 insertions(+), 11 deletions(-)
+
+diff --git a/src/game.cpp b/src/game.cpp
+index 2f4adc5..a028704 100644
+--- a/src/game.cpp
++++ b/src/game.cpp
+@@ -443,6 +443,50 @@ bool fixed_timestep_active()
+   return g_fixed_timestep == 1;
+ }
+ 
++// DOS-PORT (patch 0335): the hit-shake timer advances per logic tick.
++//
++// shaketime and DamageWaiting are game state (about 40 reads in ObjManager.cpp
++// and ai/), but DrawScene counted them down, once per DISPLAYED frame. At one
++// frame per tick that is the authored behaviour. Under FIXED_TIMESTEP a slow
++// machine runs several ticks per frame, so enemies stayed in the hit state for
++// longer, and one faster than 50 fps cut it short. The step now runs at the end
++// of each GM_NORMAL logic tick, where the draw of a 1:1 frame would have run it.
++// FT=0 and every other mode keep the step in DrawScene.
++// Strict-"0" killswitch: SDL_HINT_DOS_SHAKE_FT=0.
++static int g_shake_ft = -1; // -1 undecided / 0 off / 1 on
++bool shake_ft_active()
++{
++  if (g_shake_ft < 0)
++  {
++    const char *e = std::getenv("SDL_HINT_DOS_SHAKE_FT");
++    g_shake_ft = (e && e[0] == '0' && e[1] == '\0') ? 0 : 1;
++    LOG_INFO("hit-shake fixed-timestep: {}", g_shake_ft ? "ENABLED (default)" : "DISABLED (killswitch; counts displayed frames)");
++  }
++  return g_shake_ft == 1;
++}
++
++static void _step_shake(Object *o)
++{
++  if (o->shaketime)
++  {
++    o->display_xoff = (o->shaketime & 2) ? 1 : -1;
++    if (!--o->shaketime)
++      o->display_xoff = 0;
++  }
++  else if (o->DamageWaiting > 0)
++  {
++    o->DamageText->AddQty(o->DamageWaiting);
++    o->DamageWaiting = 0;
++  }
++}
++
++// True while the current draw follows GM_NORMAL logic ticks run by the
++// fixed-timestep split, i.e. when per-tick steps have already been taken.
++bool ft_split_draw_active()
++{
++  return fixed_timestep_active() && game._tick_dispatch == Game::TD_GM_NORMAL_SPLIT;
++}
++
+ // DOS-PORT (patch 0224, small-polish item 3): killswitch for the menu
+ // slide-in fixed-timestep fix. The teleporter (StageSelect "- WARP -"
+ // banner, fWarpY) and the save/load screen (SaveSelect character pic,
+@@ -552,6 +596,11 @@ void Game::tick_state(void)
+       _tick_dispatch = TD_GM_NORMAL_SPLIT;
+       NXE::Diag::ModeTickStateTimer _mtst;
+       game_tick_normal_state();
++      // patch 0335: see shake_ft_active().
++      if (fixed_timestep_active() && shake_ft_active())
++        for (Object *o = lowestobject; o != NULL; o = o->higher)
++          if (o != player)
++            _step_shake(o);
+     }
+     else
+     {
+@@ -1367,17 +1416,9 @@ void DrawScene(void)
+ 
+     // shake enemies that were just hit. when they stop shaking,
+     // start rising up how many damage they took.
+-    if (o->shaketime)
+-    {
+-      o->display_xoff = (o->shaketime & 2) ? 1 : -1;
+-      if (!--o->shaketime)
+-        o->display_xoff = 0;
+-    }
+-    else if (o->DamageWaiting > 0)
+-    {
+-      o->DamageText->AddQty(o->DamageWaiting);
+-      o->DamageWaiting = 0;
+-    }
++    // patch 0335: under the fixed-timestep split the logic tick did this.
++    if (!(ft_split_draw_active() && shake_ft_active()))
++      _step_shake(o);
+ 
+     // get object's onscreen position
+     scr_x = (o->x / CSFI) - (map.displayed_xscroll / CSFI);
+diff --git a/src/game.h b/src/game.h
+index d466023..d2c0039 100644
+--- a/src/game.h
++++ b/src/game.h
+@@ -254,6 +254,8 @@ void game_tick_normal_render(void);
+ // "=0" killswitch reverts to the wave-56 1:1 path, byte-identical to
+ // wave-37 production.
+ bool fixed_timestep_active();
++bool ft_split_draw_active();   // patch 0335
++bool shake_ft_active();        // patch 0335
+ bool menu_slide_ft_active(); // patch 0224: menu slide-in 50 Hz fix killswitch
+ 
+ void AssignExtraSprites(void);
+-- 
+2.47.3
+
