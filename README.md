@@ -121,7 +121,7 @@ MIDI backends offer a choice of music sets: an `org2mid` conversion of the origi
 See **[Releases](https://github.com/ecliptik/doskutsu/releases)** for pre-built binaries, or build from source (see [Building](#building)).
 
 <!-- LATEST-RELEASE:START -->
-**Latest release:** [`doskutsu-1.8.2.zip`](https://github.com/ecliptik/doskutsu/releases/download/v1.8.2/doskutsu-1.8.2.zip) (v1.8.2)
+**Latest release:** [`doskutsu-1.8.3.zip`](https://github.com/ecliptik/doskutsu/releases/download/v1.8.3/doskutsu-1.8.3.zip) (v1.8.3)
 <!-- LATEST-RELEASE:END -->
 
 Each bundle (`doskutsu-<version>.zip`) contains `DOSKUTSU.EXE`, `SETUP.EXE`, the `CWSDPMI.EXE` DPMI host, license texts, and NXEngine-evo's GPLv3 engine data. The engine is the program; game data is user-supplied, like a Doom source port shipping without an IWAD.
