@@ -530,6 +530,7 @@ BANNER_REGEX=(
   "dos_port_dbg: periodic lines (ON|OFF \\(untagged\\)) \\(SDL/0127"
   "dos_port_dbg: buffered from here \\(SDL/0128\\)"
   "log: buffered from here \\(patch 0333\\)"
+  "mode-change key handover: (ENABLED \\(default\\)|DISABLED \\(killswitch\\))"
 )
 BANNER_SEVERITY=(
   "forbidden"
@@ -695,6 +696,7 @@ BANNER_SEVERITY=(
   "required"
   "required"
   "required"
+  "optional"
   "optional"
   "optional"
 )
@@ -874,6 +876,7 @@ BANNER_LABEL=(
   "SDL/0127 periodic-line gate (REQUIRED -- logged on the first periodic check, which every frame flush makes, in both states: ON when DOS_PORT_LOG_TAG is set or DOS_PORT_LOG_VERBOSE=1, OFF (untagged) otherwise)"
   "SDL/0128 buffered backend log (optional -- logged once at the first stage-load flush point; absent under DOS_PORT_LOG_SYNC=1 or if no stage loads)"
   "0333 buffered engine log (optional -- LOG_INFO at the first stage-load flush point, so only at INFO level (tagged or verbose); absent under DOS_PORT_LOG_SYNC=1)"
+  "0339 mode-change key handover (optional -- LOG_INFO the first time play leaves GM_NORMAL (inventory, map system), so only at INFO level and only if such a screen opens)"
 )
 
 if [[ "$SKIP_GATE" == "1" ]]; then

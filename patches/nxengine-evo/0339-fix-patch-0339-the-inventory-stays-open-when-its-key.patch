@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Mon, 21 Dec 2026 18:32:06 -0800
+Subject: [PATCH] fix patch 0339 -- the inventory stays open when its key is
+ held
+
+Why DOS needs this: under FIXED_TIMESTEP the engine runs GM_NORMAL in
+run_tick_fixed() and every other mode in run_tick(), and the two update
+lastinputs at different points. A key press that opened the inventory (or
+the map system) was seen as a new press again on the first tick of the
+new screen, which closed it: any press held for more than one logic tick.
+
+lastinputs is now brought up to date when a tick leaves GM_NORMAL.
+FT=0 is unchanged. Killswitch: SDL_HINT_DOS_MODE_KEY_HANDOVER=0.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/main.cpp | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/src/main.cpp b/src/main.cpp
+index d831828..32b4364 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -896,6 +896,26 @@ extern "C" void io_audit_emit(const char *op, const char *path,
+            _phase_names[p], op ? op : "(null)", base, bytes, wall_us);
+ }
+ 
++// DOS-PORT (patch 0339): hand the key state over when a logic tick leaves GM_NORMAL.
++//
++// The two loops keep lastinputs differently: run_tick() copies inputs into it
++// at the END of a tick, run_tick_fixed() at the START of the next one. When a
++// tick here opened the inventory or the map system, the next frame ran in
++// run_tick() with lastinputs still from the tick BEFORE the key press, so
++// justpushed() saw the same press again and the screen closed at once.
++// Strict-"0" killswitch: SDL_HINT_DOS_MODE_KEY_HANDOVER=0.
++static bool mode_key_handover_active()
++{
++  static int on = -1;
++  if (on < 0)
++  {
++    const char *e = std::getenv("SDL_HINT_DOS_MODE_KEY_HANDOVER");
++    on            = (e && e[0] == '0' && e[1] == '\0') ? 0 : 1;
++    LOG_INFO("mode-change key handover: {}", on ? "ENABLED (default)" : "DISABLED (killswitch)");
++  }
++  return on == 1;
++}
++
+ static void run_tick_fixed(void)
+ {
+   static int frameskip      = 0;
+@@ -1180,6 +1200,11 @@ static void run_tick_fixed(void)
+   }
+   _fs_after_flip();  // patch 0334
+ 
++  // patch 0339: the next frame runs in run_tick(), which expects lastinputs to
++  // hold this tick's keys. After the render half, which still needs the edges.
++  if (game.mode != GM_NORMAL && mode_key_handover_active())
++    memcpy(lastinputs, inputs, sizeof(lastinputs));
++
+   {
+     // patch 0160 (SFX-stall instrumentation, part B-1): bracket the
+     // engine-thread audio-servicing call. FINE_INSTR-gated.
+-- 
+2.47.3
+

@@ -5,6 +5,22 @@ All notable changes to DOSKUTSU are documented here. Format follows [Keep a Chan
 Per-wave performance detail, measurement logs, and analysis live in the project's
 internal docs and git history; this file keeps the user-facing summary.
 
+## [1.8.2] - 2026-12-21
+
+Fixes the inventory screen. Nothing else about the game changes.
+
+### Fixed
+
+- **The inventory opens again.** Pressing the inventory key (Q) opened the
+  inventory and closed it again at once, because the same key press was
+  counted a second time when the game switched screens. A tap or a longer
+  press now opens it, and a second press closes it.
+  From the source, every release from 1.0.0 to 1.8.1 has this fault; it was
+  seen in the two that were tested, 1.6.3 and 1.8.1. The map key was never
+  affected.
+  `SDL_HINT_DOS_MODE_KEY_HANDOVER=0` brings back the old behaviour for
+  comparison.
+
 ## [1.8.1] - 2026-12-17
 
 Fixes the mid-room stutter listed as a known issue in 1.8.0, and makes
