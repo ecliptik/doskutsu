@@ -19,12 +19,25 @@ trap 'rm -rf "$OUT"' EXIT
 
 INC=(-I"$NX" -I"$NX/src" -I"$NX/deps" -I"$ROOT/include"
      -I"$ROOT/vendor/SDL/include" -I"$ROOT/vendor/SDL_mixer/include")
-pids=()
-for f in "$NX"/src/{profile,settings,common/misc}.cpp "$ROOT"/tests/save-test/*.cpp; do
-  g++ -std=gnu++11 -w -O1 -DNXE_DOS "${INC[@]}" -c "$f" -o "$OUT/$(basename "$f" .cpp).o" &
-  pids+=($!)
+for h in SDL/include/SDL3/SDL.h SDL_mixer/include/SDL3_mixer/SDL_mixer.h; do
+  [[ -e "$ROOT/vendor/$h" ]] && continue
+  echo "save-test: vendor/$h is missing; run scripts/fetch-sources.sh first"
+  exit 1
 done
-for p in "${pids[@]}"; do wait "$p"; done
+pids=() names=()
+for f in "$NX"/src/{profile,settings,common/misc}.cpp "$ROOT"/tests/save-test/*.cpp; do
+  n=$(basename "$f" .cpp)
+  g++ -std=gnu++11 -w -O1 -DNXE_DOS "${INC[@]}" -c "$f" -o "$OUT/$n.o" 2> "$OUT/$n.err" &
+  pids+=($!) names+=("$n")
+done
+# wait for all of them before the trap may delete $OUT, then show the first error
+bad=
+for i in "${!pids[@]}"; do wait "${pids[$i]}" || bad="${bad:-${names[$i]}}"; done
+if [[ -n "$bad" ]]; then
+  echo "save-test: $bad did not compile:"
+  head -20 "$OUT/$bad.err"
+  exit 1
+fi
 
 WRAP=()
 for s in fopen fopen64 fflush fsync fclose rename remove; do WRAP+=("-Wl,--wrap=$s"); done
