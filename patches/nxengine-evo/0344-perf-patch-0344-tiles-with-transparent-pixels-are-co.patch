@@ -1,16 +1,16 @@
-From e52a6f5cf092376675442e7eadd3a22fd2189414 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Micheal Waltz <micheal@ecliptik.com>
 Date: Tue, 22 Dec 2026 11:07:36 -0800
-Subject: [PATCH 344/346] perf patch 0344 -- tiles with transparent pixels are
- copied 4 pixels at a time
+Subject: [PATCH] perf patch 0344 -- tiles with transparent pixels are copied 4
+ pixels at a time
 
 Co-Authored-By: Claude Code <noreply@anthropic.com>
 ---
  src/graphics/BlitSpans.h  |   5 ++
- src/graphics/Renderer.cpp | 134 +++++++++++++++++++++++++++++++++++++-
+ src/graphics/Renderer.cpp | 136 +++++++++++++++++++++++++++++++++++++-
  src/graphics/Surface.cpp  |  19 ++++++
  src/graphics/Surface.h    |   5 ++
- 4 files changed, 160 insertions(+), 3 deletions(-)
+ 4 files changed, 162 insertions(+), 3 deletions(-)
 
 diff --git a/src/graphics/BlitSpans.h b/src/graphics/BlitSpans.h
 index 9961a5a..46be226 100644
@@ -29,7 +29,7 @@ index 9961a5a..46be226 100644
  }; // namespace NXE
  
 diff --git a/src/graphics/Renderer.cpp b/src/graphics/Renderer.cpp
-index 3269d0f..7b7ef17 100644
+index 3269d0f..b42c83c 100644
 --- a/src/graphics/Renderer.cpp
 +++ b/src/graphics/Renderer.cpp
 @@ -474,6 +474,7 @@ std::uint32_t g_drawtile_fast_bg_calls_count_block    = 0;
@@ -65,12 +65,12 @@ index 3269d0f..7b7ef17 100644
                                       : "DISABLED (SDL_HINT_DOS_TILE_DWORD_COPY=0)");
 +  // DOS-PORT (patch 0344)
 +  LOG_INFO("Renderer::initVideo: tile mask-copy lever {} (tiles with transparent pixels or "
-+           "cut off by the edge go 4 pixels at a time; SDL_HINT_DOS_TILE_MASK_COPY=0 disables)",
-+           tile_mask_copy_enabled() ? "ENABLED (default)" : "DISABLED");
++           "cut off by the edge go 4 pixels at a time; SDL_HINT_DOS_TILE_MASK_COPY=1 opts in)",
++           tile_mask_copy_enabled() ? "ENABLED" : "DISABLED (default)");
  
    // DOS-PORT (patch 0327): BG-tilemap tile-census instrumentation
    // engagement banner -- always emitted (both states) so the smoke gate
-@@ -7467,6 +7474,100 @@ static inline void _tile_dword_copy_16(SDL_Surface *dst, SDL_Surface *src,
+@@ -7467,6 +7474,102 @@ static inline void _tile_dword_copy_16(SDL_Surface *dst, SDL_Surface *src,
    }
  }
  
@@ -91,10 +91,12 @@ index 3269d0f..7b7ef17 100644
 +// is the same for any pattern. The table is 64 bytes per tile, 15 KB for a
 +// 16x15 tileset, and one 16-byte cache line covers 4 rows.
 +//
-+// SDL_HINT_DOS_TILE_MASK_COPY=0 disables.
++// Off by default; SDL_HINT_DOS_TILE_MASK_COPY=1 turns it on. On a Pentium
++// OverDrive 83 it saved only 0.27 ms a frame in Egg Corridor (both A/B pairs,
++// 2026-12-22): 1.28x at a dword-aligned position, 1.04x at the other three.
 +bool tile_mask_copy_enabled()
 +{
-+  static const bool v = !_strict_falsy_env("SDL_HINT_DOS_TILE_MASK_COPY");
++  static const bool v = _strict_truthy_env("SDL_HINT_DOS_TILE_MASK_COPY");
 +  return v;
 +}
 +
@@ -171,7 +173,7 @@ index 3269d0f..7b7ef17 100644
  static inline bool _blit_indexed(SDL_Surface *dst, SDL_Surface *src,
                                   SDL_Rect srcrect, SDL_Rect dstrect,
                                   Uint8 colorkey, bool has_colorkey,
-@@ -8876,6 +8977,33 @@ void Renderer::drawTileFast(Surface *src, int dstx, int dsty, int srcx, int srcy
+@@ -8876,6 +8979,33 @@ void Renderer::drawTileFast(Surface *src, int dstx, int dsty, int srcx, int srcy
          _tdc_done = true;
        }
      }

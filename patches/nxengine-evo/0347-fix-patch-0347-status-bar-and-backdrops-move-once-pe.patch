@@ -1,4 +1,4 @@
-From b23545f52fe29489d44a7633fb3d320c5bb77739 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Micheal Waltz <micheal@ecliptik.com>
 Date: Tue, 22 Dec 2026 14:01:51 -0800
 Subject: [PATCH] fix patch 0347 -- status bar and backdrops move once per
@@ -14,6 +14,9 @@ The steps now run at the end of each GM_NORMAL logic tick. FT=0 and every
 other mode keep them in the drawing code, one step per frame as authored.
 SDL_HINT_DOS_DRAW_STEPS_FT=0 restores the old behaviour.
 
+The same goes for the face that slides into a dialog and the item picture
+that moves into its box (found by comparing pictures in Sand Zone).
+
 A damage number also stays where its enemy was after the enemy is gone. That
 place came from the last drawn frame, one pixel off at 18 fps; it now comes
 from the last tick.
@@ -23,18 +26,171 @@ frame.
 
 Co-Authored-By: Claude Code <noreply@anthropic.com>
 ---
- src/game.cpp      | 46 ++++++++++++++++++++++++++++++++++++++++-
- src/game.h        |  4 ++++
- src/map.cpp       | 24 ++++++++++++++++++----
- src/player.cpp    | 27 +++++++++++++++++-------
- src/statusbar.cpp | 52 +++++++++++++++++++++++++++++++----------------
- 5 files changed, 124 insertions(+), 29 deletions(-)
+ src/TextBox/ItemImage.cpp | 15 ++++++++---
+ src/TextBox/ItemImage.h   |  1 +
+ src/TextBox/TextBox.cpp   | 53 ++++++++++++++++++++++++++-------------
+ src/TextBox/TextBox.h     |  2 ++
+ src/game.cpp              | 47 +++++++++++++++++++++++++++++++++-
+ src/game.h                |  4 +++
+ src/map.cpp               | 24 +++++++++++++++---
+ src/player.cpp            | 27 ++++++++++++++------
+ src/statusbar.cpp         | 52 +++++++++++++++++++++++++-------------
+ 9 files changed, 175 insertions(+), 50 deletions(-)
 
+diff --git a/src/TextBox/ItemImage.cpp b/src/TextBox/ItemImage.cpp
+index 6d4c9d0..1b75da1 100644
+--- a/src/TextBox/ItemImage.cpp
++++ b/src/TextBox/ItemImage.cpp
+@@ -10,6 +10,7 @@
+ #include "../graphics/Renderer.h"
+ using namespace NXE::Graphics;
+ #include "TextBox.h"
++#include "../game.h"
+ 
+ #define ITEMBOX_W 76
+ #define ITEMBOX_H 32
+@@ -46,15 +47,23 @@ void TB_ItemImage::Tick(void)
+ {
+ }
+ 
+-void TB_ItemImage::Draw(void)
++// DOS-PORT (patch 0347): one step of the item moving downwards into the box.
++void TB_ItemImage::StepRise()
+ {
+   if (!fVisible)
+     return;
+-
+-  // animate moving item downwards into box
+   int desty = (ITEMBOX_H / 2) - (Renderer::getInstance()->sprites.sprites[fSprite].h / 2);
+   if (++fYOffset > desty)
+     fYOffset = desty;
++}
++
++void TB_ItemImage::Draw(void)
++{
++  if (!fVisible)
++    return;
++
++  if (!draw_steps_in_tick()) // patch 0347
++    StepRise();
+ 
+   // draw the box frame
+   TextBox::DrawFrame(ITEMBOX_X, ITEMBOX_Y, ITEMBOX_W, ITEMBOX_H);
+diff --git a/src/TextBox/ItemImage.h b/src/TextBox/ItemImage.h
+index ba54d24..6773fea 100644
+--- a/src/TextBox/ItemImage.h
++++ b/src/TextBox/ItemImage.h
+@@ -8,6 +8,7 @@ public:
+   void ResetState();
+   void Draw();
+   void Tick();
++  void StepRise(); // patch 0347
+ 
+   void SetVisible(bool enable);
+   void SetSprite(int sprite, int frame);
+diff --git a/src/TextBox/TextBox.cpp b/src/TextBox/TextBox.cpp
+index 8f90022..5368003 100644
+--- a/src/TextBox/TextBox.cpp
++++ b/src/TextBox/TextBox.cpp
+@@ -189,6 +189,7 @@ void TextBox::SetFace(int newface)
+ {
+   LOG_DEBUG("TextBox::SetFace({})", newface);
+   fFace        = newface;
++  fFaceFresh   = true; // patch 0347
+   if (newface != 0)
+   {
+     fFaceXOffset = (rtl() ? FACE_W : -FACE_W);
+@@ -267,6 +268,14 @@ void TextBox::TickState(void)
+ {
+   if (fVisible)
+   {
++    if (draw_steps_in_tick()) // patch 0347
++    {
++      // a new face shows one tick at its starting place, as when drawn 1:1
++      if (fFace != 0 && !fFaceFresh)
++        StepFace();
++      fFaceFresh = false;
++      ItemImage.StepRise();
++    }
+     TickTextBox();
+ 
+ //    ItemImage.Tick();
+@@ -340,6 +349,30 @@ void TextBox::TickTextBox()
+ }
+ 
+ 
++// DOS-PORT (patch 0347): one step of the face sliding in, taken after it was
++// drawn, or at the next logic tick.
++void TextBox::StepFace()
++{
++  if (rtl())
++  {
++    if (fFaceXOffset > 0)
++    {
++      fFaceXOffset -= (Renderer::getInstance()->sprites.sprites[SPR_FACES].w / 6);
++      if (fFaceXOffset < 0)
++        fFaceXOffset = 0;
++    }
++  }
++  else
++  {
++    if (fFaceXOffset < 0)
++    {
++      fFaceXOffset += (Renderer::getInstance()->sprites.sprites[SPR_FACES].w / 6);
++      if (fFaceXOffset > 0)
++        fFaceXOffset = 0;
++    }
++  }
++}
++
+ void TextBox::DrawTextBox()
+ {
+   int text_top = (fCoords.y + 10);
+@@ -387,24 +420,8 @@ void TextBox::DrawTextBox()
+     text_x += rtl() ? -(FACE_W + 8) : (FACE_W + 8); // move text over by width of face
+ 
+     // face slide-in animation
+-    if (rtl())
+-    {
+-      if (fFaceXOffset > 0)
+-      {
+-        fFaceXOffset -= (Renderer::getInstance()->sprites.sprites[SPR_FACES].w / 6);
+-        if (fFaceXOffset < 0)
+-          fFaceXOffset = 0;
+-      }
+-    }
+-    else
+-    {
+-      if (fFaceXOffset < 0)
+-      {
+-        fFaceXOffset += (Renderer::getInstance()->sprites.sprites[SPR_FACES].w / 6);
+-        if (fFaceXOffset > 0)
+-          fFaceXOffset = 0;
+-      }
+-    }
++    if (!draw_steps_in_tick()) // patch 0347
++      StepFace();
+   }
+ 
+   // draw text lines (the 4th line is for the first char shown on the new line during scrolling)
+diff --git a/src/TextBox/TextBox.h b/src/TextBox/TextBox.h
+index 9b9d525..3c58512 100644
+--- a/src/TextBox/TextBox.h
++++ b/src/TextBox/TextBox.h
+@@ -79,6 +79,8 @@ private:
+ 
+   uint8_t fFace;    // current NPC face or 0 if none
+   int fFaceXOffset; // for face slide-in animation
++  bool fFaceFresh = false; // patch 0347: set, but not shown yet
++  void StepFace();         // patch 0347
+   uint8_t faceFrame;
+   uint8_t faceStep = 1;
+   uint32_t faceTimer = 0;
 diff --git a/src/game.cpp b/src/game.cpp
-index 571b1a8..39d6e11 100644
+index 571b1a8..3d5da7c 100644
 --- a/src/game.cpp
 +++ b/src/game.cpp
-@@ -487,6 +487,30 @@ bool ft_split_draw_active()
+@@ -487,6 +487,31 @@ bool ft_split_draw_active()
    return fixed_timestep_active() && game._tick_dispatch == Game::TD_GM_NORMAL_SPLIT;
  }
  
@@ -42,6 +198,7 @@ index 571b1a8..39d6e11 100644
 +// step per logic tick, not one per displayed frame.
 +//
 +// The status bar (health bar running down, weapon slide, boss bar, XP flash),
++// the face sliding into a dialog, the item picture moving into its box,
 +// the backdrops that scroll by themselves, the air bubble and the place where
 +// a damage number stays kept their step inside the drawing code. At one frame
 +// per tick that is the authored speed.
@@ -65,7 +222,7 @@ index 571b1a8..39d6e11 100644
  // DOS-PORT (patch 0336): leave the catch-up loop once a stage change is pending.
  // gameloop() acts on switchstage.mapno between frames, so a slow frame ran up to
  // MAX_CATCHUP-1 further ticks in the old room after a door had triggered.
-@@ -729,6 +753,25 @@ void Game::tick_state(void)
+@@ -729,6 +754,25 @@ void Game::tick_state(void)
    NXE::Diag::g_w237_prev_scroll_x = map.displayed_xscroll;
    NXE::Diag::g_w237_prev_scroll_y = map.displayed_yscroll;
    ++NXE::Diag::g_w237_total_frames_block;
@@ -91,7 +248,7 @@ index 571b1a8..39d6e11 100644
  }
  
  // DOS-PORT (patch 0152, Phase 11 wave-56 -- Track B B1): the drawcall
-@@ -1457,7 +1500,8 @@ void DrawScene(void)
+@@ -1457,7 +1501,8 @@ void DrawScene(void)
        continue; // player drawn specially in DrawPlayer
  
      // keep it's floattext linked with it's position

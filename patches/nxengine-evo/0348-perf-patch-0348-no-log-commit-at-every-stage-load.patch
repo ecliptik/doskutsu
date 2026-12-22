@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Tue, 22 Dec 2026 14:50:26 -0800
+Subject: [PATCH] perf patch 0348 -- no log commit at every stage load
+
+A Pentium OverDrive 83 spent 30 to 50 ms of every stage load on it, and now
+and then 250 to 490 ms (2026-12-22, QA reel).
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/Utils/Logger.cpp | 20 ++++++++++++++++++--
+ src/map.cpp          |  3 ++-
+ 2 files changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/src/Utils/Logger.cpp b/src/Utils/Logger.cpp
+index 0c6c706..71b361d 100644
+--- a/src/Utils/Logger.cpp
++++ b/src/Utils/Logger.cpp
+@@ -53,6 +53,15 @@ namespace Logger
+   static bool djgpp_log_buffered = false;
+   static int  djgpp_log_sync     = -1;
+ 
++  // DOS-PORT (patch 0348): the commit at every stage load cost 30 to 50 ms and
++  // now and then 250 to 490 ms (Pentium OverDrive 83, 2026-12-22). Now the
++  // first stage load, a WARN or worse, and exit commit. A later stage load
++  // commits only if the buffer is over half full, so that it never has to
++  // write in the middle of play. A hard reset loses the lines since the last
++  // commit; DOS_PORT_LOG_ROOMS=1 commits at every stage load again.
++  static int         djgpp_log_rooms   = -1;
++  static std::size_t djgpp_log_pending = 0;
++
+   static void djgpp_log_commit()
+   {
+     if (djgpp_log_fp)
+@@ -60,6 +69,7 @@ namespace Logger
+       std::fflush(djgpp_log_fp);
+       ::fsync(::fileno(djgpp_log_fp));
+     }
++    djgpp_log_pending = 0; // patch 0348
+   }
+ 
+   void djgpp_log_write(int lvl, const char *data, std::size_t size)
+@@ -68,6 +78,7 @@ namespace Logger
+     if (djgpp_log_fp)
+     {
+       std::fwrite(data, 1, size, djgpp_log_fp);
++      djgpp_log_pending += size; // patch 0348
+       if (now)
+         djgpp_log_commit();
+     }
+@@ -81,12 +92,17 @@ namespace Logger
+     {
+       const char *e = std::getenv("DOS_PORT_LOG_SYNC");
+       djgpp_log_sync = (e && e[0] == '1' && e[1] == '\0') ? 1 : 0;
++      e = std::getenv("DOS_PORT_LOG_ROOMS"); // patch 0348
++      djgpp_log_rooms = (e && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+     }
++    if (djgpp_log_buffered && !djgpp_log_rooms && djgpp_log_pending < DJGPP_LOG_BUFSZ / 2)
++      return; // patch 0348
+     if (!djgpp_log_buffered && !djgpp_log_sync && djgpp_log_fp)
+     {
+       LOG_INFO("log: buffered from here (patch 0333) -- lines below WARN are "
+-               "committed at stage loads and at exit; DOS_PORT_LOG_SYNC=1 "
+-               "commits every line");
++               "committed at exit, with the next WARN or when the buffer is half full "
++               "at a stage load (patch 0348); DOS_PORT_LOG_ROOMS=1 commits at every "
++               "stage load, DOS_PORT_LOG_SYNC=1 every line");
+       djgpp_log_buffered = true;
+     }
+     djgpp_log_commit();
+diff --git a/src/map.cpp b/src/map.cpp
+index 671cb5a..997933b 100644
+--- a/src/map.cpp
++++ b/src/map.cpp
+@@ -1662,7 +1662,8 @@ bool load_stage(int stage_no)
+   LOG_INFO(" >> Entering stage {}: '{}'.", stage_no, stages[stage_no].stagename);
+ #ifdef __DJGPP__
+   // DOS-PORT (patch 0333): commit the logs here, where the load already
+-  // costs a pause, instead of line by line during play.
++  // costs a pause, instead of line by line during play. Since patch 0348 only
++  // the first time and when the buffer is over half full.
+   NXE::Utils::Logger::djgpp_log_flush_point();
+ #endif
+   game.curmap = stage_no; // do it now so onspawn events will have it
+-- 
+2.47.3
+
