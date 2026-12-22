@@ -28,6 +28,7 @@
 static scfg_t      g_cfg;
 static sysprofile_t g_prof;
 static int          g_dirty; /* unsaved changes */
+static scfg_t       g_untouched; /* settings that hold no choice of the user's */
 
 /* MIDI music sets discovered on disk (backlog #39). Rescanned on entry to the
  * Music screen; the conditional "MIDI music set" row + its picker read these. */
@@ -1800,6 +1801,13 @@ static void screen_autodetect(void)
   const char *bval, *pval, *pname;
   int bw = 60, bh = 14, bx, by, x, y, scls;
 
+  /* recommend_apply() starts from the defaults, so it also drops key and
+   * joystick settings. Ask when there is something to lose. */
+  if (scfg_differs(&g_cfg, &g_untouched) &&
+      !tui_yesno("AUTO-DETECT",
+                 "Replace all your settings, including keys and joystick?", 1))
+    return;
+
   recommend_apply(&g_cfg, &g_prof, NULL, 0); /* apply; we render our own lines */
   /* T47 plan 3.7: Auto-detect also applies the System Speed class macro, using
    * the SAME cpu->class mapping the System Speed screen uses (so the two never
@@ -1807,6 +1815,7 @@ static void screen_autodetect(void)
   scls = speed_row_for_cpu(&g_prof);
   speed_apply(scls);
   g_dirty = 1;
+  g_untouched = g_cfg;
 
   bval = scfg_get(&g_cfg, scfg_index("AUDIO_BACKEND"));
   pval = scfg_get(&g_cfg, scfg_index("PERF_MODE"));
@@ -3282,6 +3291,11 @@ int main(void)
                SPEED_ROWS[speed_row_for_cpu(&g_prof)].cls);
   }
 
+  /* Without a settings file there is nothing to lose yet; with one, only the
+   * plain defaults count as untouched. */
+  if (loaded < 0) g_untouched = g_cfg;
+  else            scfg_defaults(&g_untouched);
+
   /* Main-menu screen (T25): an X-Wing-style layout -- the always-on system
    * profile PANEL pinned at the top, the menu below it, a DESCRIPTION box at
    * the bottom showing per-item help. The profile is no longer a menu item
@@ -3372,8 +3386,12 @@ int main(void)
       else if (action == M_SPEED)    screen_speed();
       else if (action == M_INPUT)    screen_input();
       else if (action == M_ADVANCED) screen_advanced();
-      else if (action == M_SAVEEXIT) { screen_save(); break; } /* Save and exit */
-      else if (action == -2) { screen_save(); break; }  /* F10 = Save and Exit */
+      /* A failed save stays in SETUP: the edits are still in memory, so the user
+       * can free some space and try again, or quit without saving. */
+      else if (action == M_SAVEEXIT || action == -2) /* Save and exit, F10 */
+      {
+        if (screen_save()) break;
+      }
       else /* action == M_QUIT (Quit without saving) or ESC (-1) */
       {
         /* Session model: every screen's edits live in the in-memory config and
@@ -3385,8 +3403,8 @@ int main(void)
         {
           if (tui_yesno("Unsaved changes", "Save your changes before exiting?", 1))
           {
-            screen_save(); /* Yes -> write the config, then exit */
-            break;
+            if (screen_save()) break; /* Yes -> write the config, then exit */
+            continue;                 /* not written: back to the menu */
           }
           /* No -> fall through to the explicit discard confirm below. */
         }

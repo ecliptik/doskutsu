@@ -5,6 +5,17 @@ All notable changes to DOSKUTSU are documented here. Format follows [Keep a Chan
 Per-wave performance detail, measurement logs, and analysis live in the project's
 internal docs and git history; this file keeps the user-facing summary.
 
+## [Unreleased]
+
+### Fixed
+
+- **SETUP keeps your old settings when it can't save.** A full or
+  write-protected disk used to leave an empty `DOSKUTSU.CFG`, and SETUP
+  then exited and lost your changes. The old file now stays, and SETUP
+  returns to its menu so you can try again.
+- **"Auto-detect best settings" asks before it replaces your settings.**
+  It also resets keys, the joystick and the sound card.
+
 ## [1.8.2] - 2026-12-21
 
 Fixes the inventory screen. Nothing else about the game changes.

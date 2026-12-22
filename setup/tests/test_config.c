@@ -16,6 +16,7 @@
 #include <string.h>
 #include <sys/types.h>
 #include <sys/stat.h>   /* mkdir for the midiset scan fixture */
+#include <unistd.h>    /* symlink for the full-disk stand-in */
 
 #include "doskutsu_config.h"   /* engine loader */
 #include "setupcfg.h"          /* SETUP model   */
@@ -716,8 +717,58 @@ static void test_bindings(void)
   }
 }
 
+static long file_size(const char *p)
+{
+  FILE *f = fopen(p, "rb");
+  long n = -1;
+  if (f) { fseek(f, 0, SEEK_END); n = ftell(f); fclose(f); }
+  return n;
+}
+
+/* A save that can't be completed must leave the old settings file alone. */
+static void test_safe_save(void)
+{
+  static const char *p = "/tmp/DKT_SS/D.CFG";
+  scfg_t a, b;
+  long before;
+  int k = scfg_index("BIND_JUMP");
+
+  printf("[safe save]\n");
+  mkdir("/tmp/DKT_SS", 0755);
+  chmod(p, 0644);
+  remove(p); remove("/tmp/DKT_SS/D.BAK"); remove("/tmp/DKT_SS/D.TMP");
+  scfg_defaults(&a);
+  scfg_set(&a, k, "k:120");
+  CHECK(scfg_save(&a, p) == 0, "first save");
+  CHECK(scfg_save(&a, p) == 0, "save over an old file");
+  CHECK(file_size("/tmp/DKT_SS/D.BAK") < 0 && file_size("/tmp/DKT_SS/D.TMP") < 0,
+        "no .BAK or .TMP left behind");
+  before = file_size(p);
+
+  /* full disk: every write to the .TMP fails */
+  CHECK(symlink("/dev/full", "/tmp/DKT_SS/D.TMP") == 0, "full-disk stand-in");
+  scfg_set(&a, k, "k:99");
+  CHECK(scfg_save(&a, p) == -1, "full disk is reported");
+  CHECK(file_size(p) == before && scfg_load(&b, p) > 0 &&
+        strcmp(scfg_get(&b, k), "k:120") == 0, "full disk: old settings intact");
+  remove("/tmp/DKT_SS/D.TMP");
+
+  chmod(p, 0444);
+  CHECK(scfg_save(&a, p) == -1, "read-only file is reported");
+  CHECK(scfg_load(&b, p) > 0 && strcmp(scfg_get(&b, k), "k:120") == 0,
+        "read-only file: old settings intact");
+  chmod(p, 0644);
+
+  rename(p, "/tmp/DKT_SS/D.BAK"); /* power lost between the two renames */
+  CHECK(scfg_load(&b, p) > 0 && strcmp(scfg_get(&b, k), "k:120") == 0,
+        "old settings found again after a stop in mid-save");
+  CHECK(scfg_save(&a, p) == 0 && scfg_load(&b, p) > 0 &&
+        strcmp(scfg_get(&b, k), "k:99") == 0, "the next save works");
+}
+
 int main(void)
 {
+  test_safe_save();
   test_loader();
   test_roundtrip();
   test_scfg_differs();
