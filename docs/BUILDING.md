@@ -165,6 +165,7 @@ Re-running `make nxengine` after an edit in NXEngine-evo source only rebuilds NX
 make setup                 # build build/setup/setup.exe (scaffold, no SDL link)
 make -C setup AUDIOTEST=1   # build the live-audio SETUP.EXE (links the built SDL3 stack)
 make setup-test            # host-side unit tests (config loader + recommend matrix)
+make save-test             # save files: full disk, read-only, a stop at every step
 ```
 
 `make setup` builds the no-SDL scaffold (enough to drive the TUI and the `DOSKUTSU.CFG` round-trip); the `AUDIOTEST=1` flavor links the already-built `build/sysroot` SDL3 + SDL3_mixer libraries so SETUP can play the real audio test, and is the flavor `make dist` and `make stage` ship. `make setup-test` runs with the host compiler -- no DOS toolchain or emulator needed.
