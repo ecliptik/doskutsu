@@ -1,0 +1,102 @@
+From 766c6daa83087f0987958df520f2e784d8a737b7 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Wed, 23 Dec 2026 11:21:36 -0800
+Subject: [PATCH] patch 0360 -- whole tiles are copied by straight code
+
+GCC builds the block that copies a whole tile for size: three divisions a tile,
+single-byte copies with a branch each at both ends of every row. In Sand Zone it
+took 4.75 ms of a 22 ms picture on a Pentium OverDrive 83, of which 1.0 ms was
+the copying itself. Now the alignment is looked at once a tile and one of four
+straight loops does the 16 rows; every store is aligned.
+Strict-"0" killswitch: SDL_HINT_DOS_TILE_STRAIGHT=0. Not yet measured.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/graphics/Renderer.cpp | 64 ++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 63 insertions(+), 1 deletion(-)
+
+diff --git a/src/graphics/Renderer.cpp b/src/graphics/Renderer.cpp
+index faa3115..970b93c 100644
+--- a/src/graphics/Renderer.cpp
++++ b/src/graphics/Renderer.cpp
+@@ -7487,6 +7487,56 @@ static inline void _tile_dword_copy_16(SDL_Surface *dst, SDL_Surface *src,
+   }
+ }
+ 
++// DOS-PORT (patch 0360): the same copy as straight code.
++//
++// GCC treats the block that holds _tile_dword_copy_16 as unlikely and builds it
++// for size: three idiv for the table index, and single movsb with a branch each
++// at both ends of a row. In Sand Zone drawTileFast took 4.75 ms of a 22 ms
++// picture on a Pentium OverDrive 83, and only 1.0 ms of that was the copying of
++// 4 pixels at a time (stack profile by instruction, 2026-12-23).
++//
++// The alignment of the destination is the same in all 16 rows (the caller checks
++// that the pitch is a multiple of 4), so it is looked at once. Every store is
++// aligned; the loads need not be.
++// Strict-"0" killswitch: SDL_HINT_DOS_TILE_STRAIGHT=0.
++static bool tile_straight_enabled()
++{
++  static const bool v = []() {
++    const bool on = !_strict_falsy_env("SDL_HINT_DOS_TILE_STRAIGHT");
++    LOG_INFO("whole tiles copied by straight code: {} (SDL_HINT_DOS_TILE_STRAIGHT=0 turns this off)",
++             on ? "ENABLED (default)" : "DISABLED");
++    return on;
++  }();
++  return v;
++}
++
++static inline __attribute__((always_inline)) void _put4(Uint8 *d, const Uint8 *s) { Uint32 v; std::memcpy(&v, s, 4); std::memcpy(d, &v, 4); }
++static inline __attribute__((always_inline)) void _put2(Uint8 *d, const Uint8 *s) { Uint16 v; std::memcpy(&v, s, 2); std::memcpy(d, &v, 2); }
++
++static __attribute__((noinline, hot)) void _tile_straight_copy_16(Uint8 *d, int dpitch, const Uint8 *s, int spitch)
++{
++  int r = TILE_H;
++  switch ((std::uintptr_t)d & 3u)
++  {
++    case 0:
++#pragma GCC unroll 1
++      do { _put4(d, s); _put4(d + 4, s + 4); _put4(d + 8, s + 8); _put4(d + 12, s + 12); d += dpitch; s += spitch; } while (--r);
++      break;
++    case 1:
++#pragma GCC unroll 1
++      do { d[0] = s[0]; _put2(d + 1, s + 1); _put4(d + 3, s + 3); _put4(d + 7, s + 7); _put4(d + 11, s + 11); d[15] = s[15]; d += dpitch; s += spitch; } while (--r);
++      break;
++    case 2:
++#pragma GCC unroll 1
++      do { _put2(d, s); _put4(d + 2, s + 2); _put4(d + 6, s + 6); _put4(d + 10, s + 10); _put2(d + 14, s + 14); d += dpitch; s += spitch; } while (--r);
++      break;
++    default:
++#pragma GCC unroll 1
++      do { d[0] = s[0]; _put4(d + 1, s + 1); _put4(d + 5, s + 5); _put4(d + 9, s + 9); _put2(d + 13, s + 13); d[15] = s[15]; d += dpitch; s += spitch; } while (--r);
++      break;
++  }
++}
++
+ // DOS-PORT (patch 0344): masked 4-pixel tile copy.
+ //
+ // drawTileFast sent every tile with a transparent pixel, and every tile cut
+@@ -8980,7 +9030,19 @@ void Renderer::drawTileFast(Surface *src, int dstx, int dsty, int srcx, int srcy
+ 
+     const unsigned char *_tdc_tbl = _tdc_shape_ok ? src->opaqueTileTable() : nullptr;
+     bool _tdc_done = false;
+-    if (_tdc_tbl)
++    if (_tdc_tbl && !(_tf_dst->pitch & 3) && tile_straight_enabled())
++    {
++      // patch 0360. The shape check above keeps all of these at 0 or more.
++      const unsigned _sx = (unsigned)srcrect.x, _sy = (unsigned)srcrect.y;
++      if (_tdc_tbl[(_sy / TILE_H) * ((unsigned)_tf_src->w / TILE_W) + _sx / TILE_W])
++      {
++        _tile_straight_copy_16((Uint8 *)_tf_dst->pixels + dstrect.y * _tf_dst->pitch + dstrect.x, _tf_dst->pitch,
++                               (const Uint8 *)_tf_src->pixels + srcrect.y * _tf_src->pitch + srcrect.x, _tf_src->pitch);
++        ++NXE::Diag::g_tdc_engaged_block;
++        _tdc_done = true;
++      }
++    }
++    else if (_tdc_tbl)
+     {
+       const int _tdc_cols = _tf_src->w / TILE_W;
+       const int _tdc_idx  = (srcrect.y / TILE_H) * _tdc_cols + (srcrect.x / TILE_W);
+-- 
+2.47.3
+
