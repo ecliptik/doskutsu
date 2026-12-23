@@ -1,0 +1,235 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Tue, 22 Dec 2026 16:14:27 -0800
+Subject: [PATCH 352/352] perf patch 0352 -- wall checks are reused for objects
+ that have not moved
+
+Object::UpdateBlockStates asks the map up to 20 times per object and tick. The
+answers depend only on the object's pixel position, sprite, slope flag and
+blocking type, and on the map's tiles, so they are kept until one of those
+changes. SDL_HINT_DOS_BLOCK_MEMO=0 disables.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/ai/hell/hell.cpp |  2 ++
+ src/map.cpp          |  4 +++
+ src/map.h            |  6 +++++
+ src/object.cpp       | 64 +++++++++++++++++++++++++++++++++++++++++++-
+ src/object.h         | 10 +++++++
+ src/tsc.cpp          |  2 ++
+ 6 files changed, 87 insertions(+), 1 deletion(-)
+
+diff --git a/src/ai/hell/hell.cpp b/src/ai/hell/hell.cpp
+index 7833715..21c9a5c 100644
+--- a/src/ai/hell/hell.cpp
++++ b/src/ai/hell/hell.cpp
+@@ -795,6 +795,7 @@ void ai_deleet(Object *o)
+ 
+             map.tiles[x][y]     = 0;
+             map.tiles[x][y + 1] = 0;
++            map_tiles_changed(); // patch 0352
+             // DOS-PORT (patch 0315, stage 3b): third tile-mutation site.
+             map_note_tile_mutation();
+           }
+@@ -805,6 +806,7 @@ void ai_deleet(Object *o)
+ 
+             map.tiles[x][y]     = 0;
+             map.tiles[x + 1][y] = 0;
++            map_tiles_changed(); // patch 0352
+           }
+         }
+         break;
+diff --git a/src/map.cpp b/src/map.cpp
+index 578f5db..5c22f03 100644
+--- a/src/map.cpp
++++ b/src/map.cpp
+@@ -1273,6 +1273,7 @@ uint32_t tilekey[MAX_TILES];   // mapping from tile codes -> tile attributes
+ 
+ uint8_t oob_tile_count;
+ uint32_t oob_tiles[4];
++uint32_t map_tiles_version = 1; // patch 0352; 0 marks an object never checked
+ 
+ // load stage "stage_no", this entails loading the map (pxm), enemies (pxe), tileset (pbm),
+ // tile attributes (pxa), and script (tsc).
+@@ -1897,6 +1898,7 @@ bool load_map(const std::string &fname)
+     LOG_DEBUG("load_map: level size {}x{}", map.xsize, map.ysize);
+   }
+ 
++  map_tiles_changed(); // patch 0352
+   for (y = 0; y < map.ysize; y++)
+   {
+     for (x = 0; x < map.xsize; x++)
+@@ -2220,6 +2222,7 @@ bool load_tileattr(const std::string &fname)
+     return 1;
+   }
+ 
++  map_tiles_changed(); // patch 0352
+   for (i = 0; i < 256; i++)
+   {
+     tc          = fgetc(fp);
+@@ -4874,6 +4877,7 @@ void map_ChangeTileWithSmoke(int x, int y, int newtile, int nclouds, bool boomfl
+     return;
+ 
+   map.tiles[x][y] = newtile;
++  map_tiles_changed(); // patch 0352
+ 
+   // DOS-PORT (patch 0097, Phase 9 wave 23 W23A Path B): bump the
+   // tilemap cache mutation counter. Cache key includes this counter,
+diff --git a/src/map.h b/src/map.h
+index 6267f2c..7d97256 100644
+--- a/src/map.h
++++ b/src/map.h
+@@ -85,6 +85,12 @@ void map_focus(Object *o, int spd = 16);
+ 
+ extern uint8_t tilecode[MAX_TILES];
+ extern uint32_t tileattr[MAX_TILES];
++
++// DOS-PORT (patch 0352): counts every change to map.tiles, tilecode or
++// tileattr. Whoever writes one of them must call map_tiles_changed(), or
++// Object::UpdateBlockStates keeps answers from before the change.
++extern uint32_t map_tiles_version;
++inline void map_tiles_changed() { ++map_tiles_version; }
+ extern uint32_t tilekey[256];
+ extern Object *ID2Lookup[65536];
+ 
+diff --git a/src/object.cpp b/src/object.cpp
+index 6ca3dd9..c0545cb 100644
+--- a/src/object.cpp
++++ b/src/object.cpp
+@@ -11,6 +11,7 @@ using namespace NXE::Graphics;
+ #include "debug.h"
+ #include "game.h"
+ #include "map.h"
++#include <cstdlib>
+ #include "player.h"
+ #include "slope.h"
+ #include "sound/SoundManager.h"
+@@ -427,12 +428,60 @@ bool Object::CheckSolidIntersect(Object *other, const Point *pointlist, int npoi
+ 
+ // update the blocked states of object o.
+ // updatemask specifies which states are in need of updating.
++// DOS-PORT (patch 0352): these answers depend only on where the object is, in
++// whole pixels, on its sprite, on what blocks it, and on the map's tiles. Most
++// objects in a room stand still, so the last answers are kept and reused until
++// one of those changes. Bricks are not part of it: they are objects and move.
++// SDL_HINT_DOS_BLOCK_MEMO=0 disables.
++static bool _block_memo_on()
++{
++  static const bool v = []() {
++    const char *e = std::getenv("SDL_HINT_DOS_BLOCK_MEMO");
++    const bool on = !(e && e[0] == '0' && e[1] == 0);
++    LOG_INFO("object: wall checks reused {} (SDL_HINT_DOS_BLOCK_MEMO=0 disables)",
++             on ? "ENABLED (default)" : "DISABLED");
++    return on;
++  }();
++  return v;
++}
++
+ void Object::UpdateBlockStates(uint8_t updatemask)
+ {
+   Object *const &o  = this;
+   SIFSprite *sprite = Sprite();
+   int mask          = GetBlockingType();
+ 
++  // patch 0352
++  auto &memo              = this->block_memo;
++  const uint8_t requested = updatemask;
++  const bool memo_on      = _block_memo_on();
++  if (memo_on)
++  {
++    const int px = o->x / CSFI, py = o->y / CSFI;
++    const bool follow = (o->nxflags & NXFLAG_FOLLOW_SLOPE) != 0;
++    if (memo.tiles != map_tiles_version || memo.x != px || memo.y != py || memo.sprite != o->sprite ||
++        memo.mask != mask || memo.follow_slope != follow)
++    {
++      memo.tiles        = map_tiles_version;
++      memo.x            = px;
++      memo.y            = py;
++      memo.sprite       = o->sprite;
++      memo.mask         = mask;
++      memo.follow_slope = follow;
++      memo.have         = 0;
++    }
++    const uint8_t known = memo.have & updatemask;
++    if (known & LEFTMASK)
++      o->blockl = memo.l;
++    if (known & RIGHTMASK)
++      o->blockr = memo.r;
++    if (known & UPMASK)
++      o->blocku = memo.u;
++    if (known & DOWNMASK)
++      o->blockd = memo.d;
++    updatemask &= ~known;
++  }
++
+   if (updatemask & LEFTMASK)
+   {
+     o->blockl = CheckAttribute(&sprite->block_l, mask);
+@@ -473,9 +522,22 @@ void Object::UpdateBlockStates(uint8_t updatemask)
+       o->blockd = CheckStandOnSlope(o) ? 1 : 0;
+   }
+ 
++  if (memo_on && updatemask) // patch 0352
++  {
++    if (updatemask & LEFTMASK)
++      memo.l = o->blockl;
++    if (updatemask & RIGHTMASK)
++      memo.r = o->blockr;
++    if (updatemask & UPMASK)
++      memo.u = o->blocku;
++    if (updatemask & DOWNMASK)
++      memo.d = o->blockd;
++    memo.have |= updatemask;
++  }
++
+   // have player be blocked by objects with FLAG_SOLID_BRICK set
+   if (o == player)
+-    o->SetBlockForSolidBrick(updatemask);
++    o->SetBlockForSolidBrick(requested);
+ }
+ 
+ // called from UpdateBlockedStates used w/ player.
+diff --git a/src/object.h b/src/object.h
+index 0dcf18e..14bd91e 100644
+--- a/src/object.h
++++ b/src/object.h
+@@ -147,6 +147,16 @@ public:
+ 
+   // rising damage points
+   FloatText *DamageText;
++  // patch 0352: the last answers of UpdateBlockStates and what they were for
++  struct
++  {
++    uint32_t tiles; // map_tiles_version
++    int x, y;       // in whole pixels
++    int sprite, mask;
++    bool follow_slope;
++    uint8_t have; // LEFTMASK etc. of the answers below
++    uint8_t l, r, u, d;
++  } block_memo;
+   // tracks amount of damage dealt quickly, while the objects is still shaking from
+   // previous shots. displaying this damage is postponed until the enemy stops shaking.
+   int DamageWaiting;
+diff --git a/src/tsc.cpp b/src/tsc.cpp
+index 522a66f..1b63a83 100644
+--- a/src/tsc.cpp
++++ b/src/tsc.cpp
+@@ -1107,6 +1107,7 @@ void TSC::ExecScript(ScriptInstance *s)
+ 
+       case OP_SMP:
+         map.tiles[parm[0]][parm[1]]--;
++        map_tiles_changed(); // patch 0352
+         break;
+       case OP_SNP:
+       {
+@@ -1120,6 +1121,7 @@ void TSC::ExecScript(ScriptInstance *s)
+         int x           = parm[0];
+         int y           = parm[1];
+         map.tiles[x][y] = parm[2];
++        map_tiles_changed(); // patch 0352
+ 
+         // DOS-PORT (patch 0315, stage 3b): TSC <CMP is a tile-mutation site
+         // and must invalidate the world cache. Patch 0144 already treats it
+-- 
+2.47.3
+

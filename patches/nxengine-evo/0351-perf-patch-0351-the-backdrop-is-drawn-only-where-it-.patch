@@ -1,0 +1,258 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Tue, 22 Dec 2026 16:10:40 -0800
+Subject: [PATCH 351/352] perf patch 0351 -- the backdrop is drawn only where
+ it can be seen
+
+Every fully opaque tile is painted over the backdrop later in the same frame.
+The backdrop now skips those cells and goes out in aligned dwords from the
+small backdrop picture. The picture does not change.
+SDL_HINT_DOS_BACKDROP_VISIBLE=0 disables.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/game.cpp           |   2 +-
+ src/graphics/Tileset.h |   2 +
+ src/map.cpp            | 168 ++++++++++++++++++++++++++++++++++++++++-
+ src/map.h              |   4 +-
+ 4 files changed, 173 insertions(+), 3 deletions(-)
+
+diff --git a/src/game.cpp b/src/game.cpp
+index 3d5da7c..2a66d21 100644
+--- a/src/game.cpp
++++ b/src/game.cpp
+@@ -1451,7 +1451,7 @@ void DrawScene(void)
+         NXE::Diag::MdtBgBackdropTimer _mtbg_bd;
+         if (!bg_skip_unchanged)
+         {
+-          map_draw_backdrop();
++          map_draw_backdrop(true) /* patch 0351 */;
+         }
+       }
+       // patch 0125 (wave 29 W29A): mdt_bg_tilelayer sub-bracket -- wraps
+diff --git a/src/graphics/Tileset.h b/src/graphics/Tileset.h
+index 81d02bd..345f852 100644
+--- a/src/graphics/Tileset.h
++++ b/src/graphics/Tileset.h
+@@ -76,6 +76,8 @@ class Tileset
+     // 256-entry table (all-zero -> "nothing skippable", the safe
+     // fallback when the surface has no colorkey or is not INDEX8).
+     const uint8_t *blankTable() const { return _tile_blank; }
++    // patch 0351: the sheet itself, for its per-tile opacity table (0316).
++    Surface *sheet() const { return _tileset; }
+   private:
+     // patch 0328: scan the loaded tilesheet and mark fully-transparent
+     // tiles. Safe-by-construction: only tiles whose every pixel is the
+diff --git a/src/map.cpp b/src/map.cpp
+index eeb0e42..578f5db 100644
+--- a/src/map.cpp
++++ b/src/map.cpp
+@@ -857,8 +857,10 @@ static bool _render_layered_to_surface(SDL_Surface *target, Renderer *r,
+ // DOS-PORT (patch 0080): release the cache surface and reset all key
+ // fields. Called by map_flush_graphics() (mode change) so the cache
+ // doesn't outlive the backdrop[] surfaces it was rendered from.
++static void _backdrop_visible_reset(); // patch 0351
+ static void _backdrop_cache_reset()
+ {
++  _backdrop_visible_reset();
+   if (g_backdrop_cache_sfc)
+   {
+     SDL_DestroySurface(g_backdrop_cache_sfc);
+@@ -2379,7 +2381,164 @@ void map_set_backdrop(int backdrop_no)
+     map.backdrop = backdrop_no;
+ }
+ 
+-void map_draw_backdrop(void)
++// DOS-PORT (patch 0351): draw the backdrop only where it can be seen.
++//
++// Every fully opaque tile, of either tile layer, is painted over the backdrop
++// later in the same frame, so the pixels under it need no backdrop. What is
++// left goes out in 4-byte aligned dwords, straight from the small backdrop
++// picture: on these machines the memory bus sets the pace, not arithmetic.
++//
++// The spans are rounded outwards to 4 pixels, which only writes a few pixels
++// more, under tiles that are drawn afterwards.
++//
++// Falls back to the full tile loop (returns false) whenever the picture could
++// differ: a camera left of or above the map, map 74's shifted backdrop, a
++// colorkeyed or non-INDEX8 picture, a width that is no multiple of 4, lights
++// (they read the window before the front tiles are drawn), or a row clip.
++// SDL_HINT_DOS_BACKDROP_VISIBLE=0 disables.
++static Uint8 *g_bdvis_pic     = nullptr; // the picture, each row 4 bytes longer
++static int    g_bdvis_pic_id  = -1;
++
++static void _backdrop_visible_reset()
++{
++  std::free(g_bdvis_pic);
++  g_bdvis_pic    = nullptr;
++  g_bdvis_pic_id = -1;
++}
++
++static inline void _bdvis_copy(Uint8 *dst, const Uint8 *src, int bytes)
++{
++#ifdef __DJGPP__
++  int n = bytes >> 2;
++  __asm__ __volatile__("cld; rep; movsl" : "+D"(dst), "+S"(src), "+c"(n) : : "memory", "cc");
++#else
++  std::memcpy(dst, src, (size_t)bytes);
++#endif
++}
++
++static bool _backdrop_draw_visible(SDL_Surface *win, SDL_Surface *pic, int ox, int oy)
++{
++  static const bool on = []() {
++    const char *e = std::getenv("SDL_HINT_DOS_BACKDROP_VISIBLE");
++    const bool v = !(e && e[0] == '0' && e[1] == 0);
++    LOG_INFO("map: backdrop only where visible {} (SDL_HINT_DOS_BACKDROP_VISIBLE=0 disables)",
++             v ? "ENABLED (default)" : "DISABLED");
++    return v;
++  }();
++  Renderer *r = Renderer::getInstance();
++  const int w = pic->w, h = pic->h, sw = r->screenWidth, sh = r->screenHeight;
++  if (!on || r->scale != 1 || settings->lights || game.curmap == 74 ||
++      !_bg_skip_killswitch_engaged() ||
++      map.parscroll_x < 0 || map.parscroll_y < 0 ||
++      map.displayed_xscroll < 0 || map.displayed_yscroll < 0 ||
++      (w & 3) || (sw & 3) || w < 4 || h < 1 ||
++      pic->format != SDL_PIXELFORMAT_INDEX8 || win->format != SDL_PIXELFORMAT_INDEX8 ||
++      backdrop[map.backdrop]->hasColorkey() ||
++      ox < 0 || oy < 0 || ox + sw > win->w || oy + sh > win->h)
++    return false;
++  Uint8 *const base = (Uint8 *)win->pixels + (std::ptrdiff_t)oy * win->pitch + ox;
++  if (((std::uintptr_t)base & 3) || (win->pitch & 3))
++    return false;
++
++  Surface *const sheet             = r->tileset.sheet();
++  SDL_Surface *const sheet_cpu     = sheet ? sheet->surfaceCpu() : nullptr;
++  const unsigned char *const solid = sheet ? sheet->opaqueTileTable() : nullptr;
++  if (!solid || !sheet_cpu || sheet_cpu->w != 16 * TILE_W)
++    return false;
++  const int tiles = 16 * (sheet_cpu->h / TILE_H);
++
++  // A row can start at any pixel. With its first 4 bytes repeated at the end,
++  // the dword that straddles the seam is simply there.
++  const int pw = w + 4;
++  if (g_bdvis_pic_id != map.backdrop || !g_bdvis_pic)
++  {
++    _backdrop_visible_reset();
++    g_bdvis_pic = (Uint8 *)std::malloc((size_t)pw * h);
++    if (!g_bdvis_pic)
++      return false;
++    for (int y = 0; y < h; y++)
++    {
++      const Uint8 *s = (const Uint8 *)pic->pixels + (std::ptrdiff_t)y * pic->pitch;
++      std::memcpy(g_bdvis_pic + y * pw, s, w);
++      std::memcpy(g_bdvis_pic + y * pw + w, s, 4);
++    }
++    g_bdvis_pic_id = map.backdrop;
++  }
++
++  const int scroll_x = map.displayed_xscroll / CSFI, scroll_y = map.displayed_yscroll / CSFI;
++  const int mapx = scroll_x / TILE_W, left = -(scroll_x % TILE_W);
++  int mapy = scroll_y / TILE_H;
++  const int phase = map.parscroll_x % w;
++  const bool no_tiles = (game.curmap == 31); // the tile loop draws nothing there
++
++  for (int top = -(scroll_y % TILE_H); top < sh; top += TILE_H, mapy++)
++  {
++    // where the backdrop shows in this row of tiles
++    struct { int x, bytes, src; } span[(480 / TILE_W) + 2];
++    int spans = 0, from = -1;
++    for (int x = left, mx = mapx;; x += TILE_W, mx++)
++    {
++      bool covered = false;
++      if (x < sw && !no_tiles && mx < map.xsize && mapy < map.ysize)
++      {
++        const int t         = map.tiles[mx][mapy];
++        const uint32_t attr = tileattr[t];
++        covered = t < tiles && solid[t] && !(attr & TA_CURRENT) && tilecode[t] != 0x43 &&
++                  !(game.curmap == 71 && tilecode[t] == 0x41) &&
++                  !((attr & TA_FOREGROUND) && _perf_b2_skip_fg_tile(attr, TA_FOREGROUND));
++      }
++      if (x >= sw || covered)
++      {
++        if (from >= 0)
++        {
++          const int x0 = from & ~3;
++          const int x1 = x >= sw ? sw : ((x + 3) & ~3);
++          span[spans].x     = x0;
++          span[spans].bytes = x1 - x0;
++          span[spans].src   = (x0 + phase) % w;
++          spans++;
++          from = -1;
++        }
++        if (x >= sw)
++          break;
++      }
++      else if (from < 0)
++        from = x < 0 ? 0 : x;
++    }
++    if (!spans)
++      continue;
++
++    const int y0 = top < 0 ? 0 : top, y1 = top + TILE_H > sh ? sh : top + TILE_H;
++    int sy = (y0 + map.parscroll_y) % h;
++    Uint8 *line = base + (std::ptrdiff_t)y0 * win->pitch;
++    for (int y = y0; y < y1; y++, line += win->pitch)
++    {
++      const Uint8 *const row = g_bdvis_pic + sy * pw;
++      for (int i = 0; i < spans; i++)
++      {
++        Uint8 *d = line + span[i].x;
++        int s = span[i].src, todo = span[i].bytes;
++        for (;;)
++        {
++          int n = (w - s + 3) & ~3;
++          if (n > todo)
++            n = todo;
++          _bdvis_copy(d, row + s, n);
++          todo -= n;
++          if (todo <= 0)
++            break;
++          d += n;
++          s += n - w; // the seam: 0 to 3 pixels into the picture
++        }
++      }
++      if (++sy == h)
++        sy = 0;
++    }
++  }
++  return true;
++}
++
++void map_draw_backdrop(bool tiles_follow)
+ {
+   int x, y;
+   if (!backdrop[map.backdrop])
+@@ -2830,6 +2989,13 @@ void map_draw_backdrop(void)
+         const bool _c320 = r->dosCenterActive() && _thrash_centre();
+         const int  _cox  = _c320 ? r->dosCenterOx() : 0;
+         const int  _coy  = _c320 ? r->dosCenterOy() : 0;
++        if (tiles_follow && !bg_subregion_engaged && _backdrop_draw_visible(win, bg_src, _cox, _coy)) // patch 0351
++        {
++          r->commitDirectBackdropWrite();
++          _backdrop_diag_emit(BD_DIAG_PATH_THRASH, w, h,
++                              bg_subregion_engaged, bg_top, bg_bot);
++          return;
++        }
+         SDL_Rect _oldclip;
+         bool _hadclip = false;
+         if (_c320)
+diff --git a/src/map.h b/src/map.h
+index 3adc196..6267f2c 100644
+--- a/src/map.h
++++ b/src/map.h
+@@ -121,7 +121,9 @@ bool load_stages(void);
+ bool initmapfirsttime(void);
+ void initmap(void);
+ void map_set_backdrop(int backdrop_no);
+-void map_draw_backdrop(void);
++// patch 0351: tiles_follow = both tile layers are drawn over it in this frame.
++// The title screen and the like draw the backdrop alone.
++void map_draw_backdrop(bool tiles_follow = false);
+ void DrawFastLeftLayered(void);
+ 
+ // DOS-PORT (patch 0143, Phase 11 wave 48 H-A skip-when-unchanged):
+-- 
+2.47.3
+

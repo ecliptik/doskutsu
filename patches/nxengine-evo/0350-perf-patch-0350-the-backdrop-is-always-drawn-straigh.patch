@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Tue, 22 Dec 2026 16:08:14 -0800
+Subject: [PATCH 350/352] perf patch 0350 -- the backdrop is always drawn
+ straight into the window
+
+Pentium OverDrive 83, Egg Corridor, stack profile of 2026-12-22, backdrop per
+frame: straight 3.0 ms (1579 frames), from the cache 5.0 ms (498), filling the
+cache first 13.1 ms (114). SDL_HINT_DOS_BACKDROP_DIRECT=0 brings the cache
+back.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/map.cpp | 28 ++++++++++++++++++++++++++--
+ 1 file changed, 26 insertions(+), 2 deletions(-)
+
+diff --git a/src/map.cpp b/src/map.cpp
+index 997933b..eeb0e42 100644
+--- a/src/map.cpp
++++ b/src/map.cpp
+@@ -118,6 +118,24 @@ static int  g_backdrop_thrash_frames_in_state = 0;
+ static constexpr int BACKDROP_THRASH_MISS_THRESHOLD = 4;
+ static constexpr int BACKDROP_THRASH_PROBE_INTERVAL = 60;
+ 
++// DOS-PORT (patch 0350): always draw the backdrop straight into the window.
++// The cache of 0080/0126 never pays here. Egg Corridor on a Pentium OverDrive
++// 83 (stack profile, 2026-12-22), backdrop per frame: straight 3.0 ms, from
++// the cache 5.0 ms (a small tile stays in the CPU cache as the source, a whole
++// screen does not), filling the cache first 13.1 ms, in 1 frame of 20.
++// SDL_HINT_DOS_BACKDROP_DIRECT=0 brings the cache back.
++static bool _backdrop_always_direct()
++{
++  static const bool v = []() {
++    const char *e = std::getenv("SDL_HINT_DOS_BACKDROP_DIRECT");
++    const bool on = !(e && e[0] == '0' && e[1] == 0);
++    LOG_INFO("map: backdrop always direct {} (SDL_HINT_DOS_BACKDROP_DIRECT=0 disables)",
++             on ? "ENABLED (default)" : "DISABLED");
++    return on;
++  }();
++  return v;
++}
++
+ // DOS-PORT (patch 0130, Phase 11 wave-34 backdrop sub-region partial
+ // blit). Per-map FG-occlusion table + per-frame visible-Y range cache.
+ // Built once at map load (or first map_draw_backdrop call after a
+@@ -2454,6 +2472,7 @@ void map_draw_backdrop(void)
+           cache_path_engaged = true;
+ 
+           const bool cache_hit =
++              !_backdrop_always_direct() && // patch 0350
+               g_backdrop_cache_sfc &&
+               g_backdrop_cache_curmap     == game.curmap &&
+               g_backdrop_cache_id         == map.backdrop &&
+@@ -2472,7 +2491,9 @@ void map_draw_backdrop(void)
+           // motion-pause scenarios a path back to WARM without manual
+           // restart. Amortized probe cost: ~3-4 ms / 60 frames ~ 0.07
+           // ms / flip in the thrashing regime.
+-          if (g_backdrop_thrash_engaged)
++          if (_backdrop_always_direct()) // patch 0350
++            g_backdrop_thrash_engaged = true;
++          else if (g_backdrop_thrash_engaged)
+           {
+             ++g_backdrop_thrash_frames_in_state;
+             if (g_backdrop_thrash_frames_in_state >= BACKDROP_THRASH_PROBE_INTERVAL)
+@@ -2656,6 +2677,7 @@ void map_draw_backdrop(void)
+     {
+       // Cache key match check -- if all dimensions/keys agree, single blit.
+       const bool cache_hit =
++          !_backdrop_always_direct() && // patch 0350
+           g_backdrop_cache_sfc &&
+           g_backdrop_cache_curmap     == game.curmap &&
+           g_backdrop_cache_id         == map.backdrop &&
+@@ -2669,7 +2691,9 @@ void map_draw_backdrop(void)
+ 
+       // patch 0126 (wave-30 Option 2): thrashing-detect probe tick.
+       // See state-machine commentary above _backdrop_cache_reset.
+-      if (g_backdrop_thrash_engaged)
++      if (_backdrop_always_direct()) // patch 0350
++        g_backdrop_thrash_engaged = true;
++      else if (g_backdrop_thrash_engaged)
+       {
+         ++g_backdrop_thrash_frames_in_state;
+         if (g_backdrop_thrash_frames_in_state >= BACKDROP_THRASH_PROBE_INTERVAL)
+-- 
+2.47.3
+
