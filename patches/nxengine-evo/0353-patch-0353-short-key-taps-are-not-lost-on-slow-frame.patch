@@ -1,0 +1,203 @@
+From 9111ae99cb01030ce48199589d6009f7a7c44ec3 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Tue, 22 Dec 2026 19:56:24 -0800
+Subject: [PATCH] patch 0353 -- short key taps are not lost on slow frames
+
+A key pressed and released between two polls never reached the game. Each poll
+now takes at most one change per action, so such a tap is down for exactly one
+tick. Holding, releasing and menu repeat are unchanged.
+SDL_HINT_DOS_TAP_LATCH=0 disables.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/game.cpp          |  4 +--
+ src/input.cpp         | 73 ++++++++++++++++++++++++++++++++++++++++---
+ src/input.h           |  1 +
+ src/map_system.cpp    |  2 +-
+ src/pause/options.cpp |  2 +-
+ 5 files changed, 74 insertions(+), 8 deletions(-)
+
+diff --git a/src/game.cpp b/src/game.cpp
+index 2a66d21..428ece1 100644
+--- a/src/game.cpp
++++ b/src/game.cpp
+@@ -216,7 +216,7 @@ bool Game::pause(int pausemode, int param)
+   }
+ 
+   if (!game.paused)
+-    memset(inputs, 0, sizeof(inputs));
++    input_clear();
+ 
+   return 0;
+ }
+@@ -1008,7 +1008,7 @@ void Game::reset()
+ {
+   NXE::Sound::SoundManager::getInstance()->stopLoopSfx();
+   tsc->StopScripts();
+-  memset(inputs, 0, sizeof(inputs));
++  input_clear();
+   memset(game.flags, 0, sizeof(game.flags));
+   memset(game.skipflags, 0, sizeof(game.skipflags));
+   game.quaketime = game.megaquaketime = 0;
+diff --git a/src/input.cpp b/src/input.cpp
+index 411a9a1..8d0c0a5 100644
+--- a/src/input.cpp
++++ b/src/input.cpp
+@@ -22,9 +22,70 @@ int ACCEPT_BUTTON = JUMPKEY;
+ int DECLINE_BUTTON = FIREKEY;
+ 
+ 
+-bool input_init(void)
++// DOS-PORT (patch 0353): short taps are not lost on slow frames.
++//
++// input_poll() used to read the whole event queue and keep each key's last
++// state, so a key pressed and released between two polls never showed: at 15 fps
++// that is any tap shorter than 66 ms, and jump and fire failed now and then.
++//
++// Now each poll takes at most one change per action. The first change of a poll
++// still counts at once, as before; only what followed it in the same poll waits
++// for the next poll. A tap is therefore down for exactly one tick, and a held
++// key, its release and the repeat in menus are what they were.
++//
++// At most 3 changes wait, so taps during a room load do not play back for long.
++// The last state always wins in the end: a key cannot get stuck.
++// SDL_HINT_DOS_TAP_LATCH=0 disables.
++static const int TAP_WAIT_MAX = 3;
++static uint8_t s_wait_n[INPUT_COUNT];    // changes not applied yet; they alternate
++static bool    s_wait_last[INPUT_COUNT]; // the state after the last of them
++
++static bool tap_latch_active()
++{
++  static const bool v = []() {
++    const char *e = std::getenv("SDL_HINT_DOS_TAP_LATCH");
++    const bool on = !(e && e[0] == '0' && e[1] == 0);
++    LOG_INFO("input: short taps kept {} (SDL_HINT_DOS_TAP_LATCH=0 disables)",
++             on ? "ENABLED (default)" : "DISABLED");
++    return on;
++  }();
++  return v;
++}
++
++static void input_change(int ino, bool down)
++{
++  if (!tap_latch_active())
++  {
++    inputs[ino] = down;
++    return;
++  }
++  if (down == (s_wait_n[ino] ? s_wait_last[ino] : inputs[ino]))
++    return;
++  s_wait_last[ino] = down;
++  if (++s_wait_n[ino] > TAP_WAIT_MAX)
++    s_wait_n[ino] -= 2; // one tap less, same end
++}
++
++static void input_apply_changes()
++{
++  for (int i = 0; i < INPUT_COUNT; i++)
++  {
++    if (!s_wait_n[i])
++      continue;
++    s_wait_n[i]--;
++    inputs[i] = s_wait_last[i] != ((s_wait_n[i] & 1) != 0);
++  }
++}
++
++void input_clear(void)
+ {
+   memset(inputs, 0, sizeof(inputs));
++  memset(s_wait_n, 0, sizeof(s_wait_n));
++}
++
++bool input_init(void)
++{
++  input_clear();
+   memset(lastinputs, 0, sizeof(lastinputs));
+   memset(mappings, -1, sizeof(mappings));
+   for (int i = 0; i < INPUT_COUNT; i++)
+@@ -505,7 +566,7 @@ void input_poll(void)
+           ino = input_get_action(key); // mappings[key];
+ 
+           if (ino != -1)
+-            inputs[ino] = (evt.type == SDL_EVENT_KEY_DOWN);
++            input_change(ino, evt.type == SDL_EVENT_KEY_DOWN); // patch 0353
+ 
+           if (evt.type == SDL_EVENT_KEY_DOWN)
+           {
+@@ -543,7 +604,7 @@ void input_poll(void)
+         ino                  = input_get_action_but(but); // mappings[key];
+         // SDL3: SDL_PRESSED constant + jbutton.state field gone; use jbutton.down (bool).
+         if (ino != -1)
+-          inputs[ino] = evt.jbutton.down;
++          input_change(ino, evt.jbutton.down); // patch 0353
+       }
+       break;
+ 
+@@ -552,7 +613,7 @@ void input_poll(void)
+         Uint8 but = evt.jbutton.button;
+         ino       = input_get_action_but(but); // mappings[key];
+         if (ino != -1)
+-          inputs[ino] = evt.jbutton.down;
++          input_change(ino, evt.jbutton.down); // patch 0353
+       }
+       break;
+ 
+@@ -590,6 +651,8 @@ void input_poll(void)
+     }
+   }
+ 
++  input_apply_changes(); // patch 0353
++
+   // handle gamepad sticks
+   //
+   // DOS-PORT (patch 0230 cont., Phase 3 / #40): this per-frame reset clears axis-mapped
+@@ -611,6 +674,8 @@ void input_poll(void)
+       if (!held && mappings[i].jbut != -1 && joy &&
+           SDL_GetJoystickButton(joy, mappings[i].jbut))
+         held = true; // or its gameport button is down
++      if (s_wait_n[i] && inputs[i])
++        held = true; // patch 0353: a tap, already released, in its one tick
+       if (!held)
+         inputs[i] = false;
+     }
+diff --git a/src/input.h b/src/input.h
+index 77a8018..16b9bbf 100644
+--- a/src/input.h
++++ b/src/input.h
+@@ -74,6 +74,7 @@ void input_set_mappings(in_action *array);
+ // rebound (0 == no BIND_* config present == today's behavior). See input.cpp.
+ int input_apply_cfg_bindings(void);
+ void input_poll(void);
++void input_clear(void); // patch 0353: all actions up, nothing waiting
+ void input_close(void);
+ bool buttondown(void);
+ bool buttonjustpushed(void);
+diff --git a/src/map_system.cpp b/src/map_system.cpp
+index 2040e12..a55e4cf 100644
+--- a/src/map_system.cpp
++++ b/src/map_system.cpp
+@@ -137,7 +137,7 @@ bool ms_init(int return_to_mode)
+ 
+ void ms_close(void)
+ {
+-  memset(inputs, 0, sizeof(inputs));
++  input_clear();
+ }
+ 
+ void ms_tick(void)
+diff --git a/src/pause/options.cpp b/src/pause/options.cpp
+index 36e7c5f..06471b7 100644
+--- a/src/pause/options.cpp
++++ b/src/pause/options.cpp
+@@ -154,7 +154,7 @@ void DialogDismissed()
+ {
+   if (opt.InMainMenu)
+   {
+-    memset(inputs, 0, sizeof(inputs));
++    input_clear();
+     game.pause(false);
+   }
+   else if (opt.InBindingMenu)
+-- 
+2.47.3
+
