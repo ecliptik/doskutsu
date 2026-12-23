@@ -1,4 +1,4 @@
-From 032f04da0c711dae4dcc4aa4591c24a17bad7b99 Mon Sep 17 00:00:00 2001
+From bec9bdf47eb83d339f0b428d5d3940021198e098 Mon Sep 17 00:00:00 2001
 From: Micheal Waltz <micheal@ecliptik.com>
 Date: Wed, 23 Dec 2026 08:16:50 -0800
 Subject: [PATCH 356/358] patch 0356 -- idle damage numbers cost nothing
@@ -9,16 +9,18 @@ use still follow their object. For the others the tick notes only where the
 object is, which is where the number of an enemy killed in one hit has to start.
 The lists are walked only while a number is showing or waits to be deleted.
 Strict-"0" killswitch: SDL_HINT_DOS_IDLE_NUMBERS=0.
+Also fixed, whatever the switch says: an enemy hit in the very tick it appeared
+showed its number at an uninitialized place. It now starts at the enemy.
 
 Co-Authored-By: Claude Code <noreply@anthropic.com>
 ---
  src/ObjManager.cpp |   2 +
- src/floattext.cpp  | 100 +++++++++++++++++++++++++++++++++++++++++++--
- src/floattext.h    |  16 ++++++++
+ src/floattext.cpp  | 108 +++++++++++++++++++++++++++++++++++++++++++--
+ src/floattext.h    |  17 +++++++
  src/game.cpp       |   9 ++--
  src/object.cpp     |   2 +-
  src/object.h       |   8 ++++
- 6 files changed, 129 insertions(+), 8 deletions(-)
+ 6 files changed, 138 insertions(+), 8 deletions(-)
 
 diff --git a/src/ObjManager.cpp b/src/ObjManager.cpp
 index ed7958c..2781f78 100644
@@ -34,7 +36,7 @@ index ed7958c..2781f78 100644
    o->x            = x - (Renderer::getInstance()->sprites.sprites[o->sprite].spawn_point.x * CSFI);
    o->y            = y - (Renderer::getInstance()->sprites.sprites[o->sprite].spawn_point.y * CSFI);
 diff --git a/src/floattext.cpp b/src/floattext.cpp
-index 638a3bd..e18198b 100644
+index 638a3bd..64b1bac 100644
 --- a/src/floattext.cpp
 +++ b/src/floattext.cpp
 @@ -1,14 +1,58 @@
@@ -96,13 +98,15 @@ index 638a3bd..e18198b 100644
  
  /*
  void c------------------------------() {}
-@@ -27,12 +71,16 @@ FloatText::FloatText(int sprite)
+@@ -27,12 +71,18 @@ FloatText::FloatText(int sprite)
    first        = this;
    this->sprite = sprite;
  
 -  Reset();
 +  owner           = NULL;
 +  counted         = false;
++  placed          = false;
++  objX = objY     = 0;
    ObjectDestroyed = false;
 +  Reset();
  }
@@ -114,7 +118,7 @@ index 638a3bd..e18198b 100644
    if (this->next)
      this->next->prev = this->prev;
    if (this->prev)
-@@ -48,6 +96,7 @@ void FloatText::Reset()
+@@ -48,6 +98,7 @@ void FloatText::Reset()
  {
    this->state       = FT_IDLE;
    this->shownAmount = 0;
@@ -122,7 +126,7 @@ index 638a3bd..e18198b 100644
  }
  
  /*
-@@ -69,6 +118,13 @@ void FloatText::AddQty(int amt)
+@@ -69,6 +120,18 @@ void FloatText::AddQty(int amt)
      this->shownAmount = amt;
      this->yoff        = FT_Y_START;
      this->timer       = 0;
@@ -133,19 +137,24 @@ index 638a3bd..e18198b 100644
 +      const auto &n = this->owner->number_at;
 +      UpdatePos(n.x, n.y, n.sprite, n.frame, n.dir);
 +    }
++    else if (this->owner && !this->placed)
++    {
++      // hit in the very tick it appeared: this used to start at a leftover place
++      UpdatePos(this->owner);
++    }
    }
    else
    {
-@@ -92,17 +148,46 @@ void FloatText::AddQty(int amt)
- 
+@@ -93,16 +156,46 @@ void FloatText::AddQty(int amt)
  // updates the position of a floattext in respect to it's object
  void FloatText::UpdatePos(Object *assoc_object)
-+{
+ {
 +  UpdatePos(assoc_object->x, assoc_object->y, assoc_object->sprite, assoc_object->frame, assoc_object->dir);
 +}
 +
 +void FloatText::UpdatePos(int obj_x, int obj_y, int obj_sprite, int obj_frame, int obj_dir)
- {
++{
++  this->placed = true;
    // get the center pixel of the object we're associated with
 -  this->objX = (assoc_object->x / CSFI) + (Renderer::getInstance()->sprites.sprites[assoc_object->sprite].w / 2);
 -  this->objY = (assoc_object->y / CSFI) + (Renderer::getInstance()->sprites.sprites[assoc_object->sprite].h / 2);
@@ -186,7 +195,7 @@ index 638a3bd..e18198b 100644
  // moves and draws the given float text if need be
  void FloatText::Draw()
  {
-@@ -181,6 +266,7 @@ void FloatText::Update()
+@@ -181,6 +274,7 @@ void FloatText::Update()
          ft->state       = FT_IDLE;
          ft->shownAmount = 0;
          ft->timer       = 0;
@@ -194,7 +203,7 @@ index 638a3bd..e18198b 100644
          return;
        }
      }
-@@ -199,6 +285,9 @@ void c------------------------------() {}
+@@ -199,6 +293,9 @@ void c------------------------------() {}
  
  void FloatText::DrawAll(void)
  {
@@ -204,7 +213,7 @@ index 638a3bd..e18198b 100644
    FloatText *ft = first;
    FloatText *nextft;
    int count = 0;
-@@ -224,6 +313,9 @@ void FloatText::DrawAll(void)
+@@ -224,6 +321,9 @@ void FloatText::DrawAll(void)
  
  void FloatText::UpdateAll(void)
  {
@@ -215,7 +224,7 @@ index 638a3bd..e18198b 100644
    FloatText *nextft;
    int count = 0;
 diff --git a/src/floattext.h b/src/floattext.h
-index 8a05c1d..5e48061 100644
+index 8a05c1d..510caf8 100644
 --- a/src/floattext.h
 +++ b/src/floattext.h
 @@ -23,15 +23,22 @@ public:
@@ -241,7 +250,7 @@ index 8a05c1d..5e48061 100644
  
  private:
    void Draw();
-@@ -48,6 +55,15 @@ private:
+@@ -48,6 +55,16 @@ private:
  
    FloatText *next, *prev;
    static FloatText *first, *last;
@@ -249,6 +258,7 @@ index 8a05c1d..5e48061 100644
 +  // DOS-PORT (patch 0356): numbers that are showing or wait to be deleted. The
 +  // lists only need walking while there are any.
 +  bool counted;
++  bool placed; // objX and objY have been set
 +  static int num_busy;
 +  void Count();
  };
