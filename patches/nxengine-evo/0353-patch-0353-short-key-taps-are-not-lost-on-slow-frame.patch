@@ -1,4 +1,4 @@
-From 9111ae99cb01030ce48199589d6009f7a7c44ec3 Mon Sep 17 00:00:00 2001
+From 0835ee61cefcc86981e64990e61e7d15dd925e1e Mon Sep 17 00:00:00 2001
 From: Micheal Waltz <micheal@ecliptik.com>
 Date: Tue, 22 Dec 2026 19:56:24 -0800
 Subject: [PATCH] patch 0353 -- short key taps are not lost on slow frames
@@ -10,12 +10,13 @@ SDL_HINT_DOS_TAP_LATCH=0 disables.
 
 Co-Authored-By: Claude Code <noreply@anthropic.com>
 ---
- src/game.cpp          |  4 +--
- src/input.cpp         | 73 ++++++++++++++++++++++++++++++++++++++++---
- src/input.h           |  1 +
+ src/game.cpp          |  4 +-
+ src/input.cpp         | 88 +++++++++++++++++++++++++++++++++++++++++--
+ src/input.h           |  2 +
+ src/main.cpp          |  1 +
  src/map_system.cpp    |  2 +-
  src/pause/options.cpp |  2 +-
- 5 files changed, 74 insertions(+), 8 deletions(-)
+ 6 files changed, 91 insertions(+), 8 deletions(-)
 
 diff --git a/src/game.cpp b/src/game.cpp
 index 2a66d21..428ece1 100644
@@ -40,10 +41,10 @@ index 2a66d21..428ece1 100644
    memset(game.skipflags, 0, sizeof(game.skipflags));
    game.quaketime = game.megaquaketime = 0;
 diff --git a/src/input.cpp b/src/input.cpp
-index 411a9a1..8d0c0a5 100644
+index 411a9a1..20ebee3 100644
 --- a/src/input.cpp
 +++ b/src/input.cpp
-@@ -22,9 +22,70 @@ int ACCEPT_BUTTON = JUMPKEY;
+@@ -22,9 +22,85 @@ int ACCEPT_BUTTON = JUMPKEY;
  int DECLINE_BUTTON = FIREKEY;
  
  
@@ -59,12 +60,15 @@ index 411a9a1..8d0c0a5 100644
 +// for the next poll. A tap is therefore down for exactly one tick, and a held
 +// key, its release and the repeat in menus are what they were.
 +//
-+// At most 3 changes wait, so taps during a room load do not play back for long.
-+// The last state always wins in the end: a key cannot get stuck.
++// At most 3 changes wait. The last state always wins in the end: a key cannot
++// get stuck. Taps made and released during a room load are dropped, or they
++// would jump, shoot or skip text in the new room; of the time before the first
++// poll after a load only each key's last state counts (input_after_load()).
 +// SDL_HINT_DOS_TAP_LATCH=0 disables.
 +static const int TAP_WAIT_MAX = 3;
 +static uint8_t s_wait_n[INPUT_COUNT];    // changes not applied yet; they alternate
 +static bool    s_wait_last[INPUT_COUNT]; // the state after the last of them
++static bool    s_after_load = false;     // the next poll is the first after a load
 +
 +static bool tap_latch_active()
 +{
@@ -94,6 +98,13 @@ index 411a9a1..8d0c0a5 100644
 +
 +static void input_apply_changes()
 +{
++  if (s_after_load)
++  {
++    for (int i = 0; i < INPUT_COUNT; i++)
++      if (s_wait_n[i])
++        s_wait_n[i] = 1; // straight to the last state
++    s_after_load = false;
++  }
 +  for (int i = 0; i < INPUT_COUNT; i++)
 +  {
 +    if (!s_wait_n[i])
@@ -101,6 +112,11 @@ index 411a9a1..8d0c0a5 100644
 +    s_wait_n[i]--;
 +    inputs[i] = s_wait_last[i] != ((s_wait_n[i] & 1) != 0);
 +  }
++}
++
++void input_after_load(void)
++{
++  s_after_load = true;
 +}
 +
 +void input_clear(void)
@@ -115,7 +131,7 @@ index 411a9a1..8d0c0a5 100644
    memset(lastinputs, 0, sizeof(lastinputs));
    memset(mappings, -1, sizeof(mappings));
    for (int i = 0; i < INPUT_COUNT; i++)
-@@ -505,7 +566,7 @@ void input_poll(void)
+@@ -505,7 +581,7 @@ void input_poll(void)
            ino = input_get_action(key); // mappings[key];
  
            if (ino != -1)
@@ -124,7 +140,7 @@ index 411a9a1..8d0c0a5 100644
  
            if (evt.type == SDL_EVENT_KEY_DOWN)
            {
-@@ -543,7 +604,7 @@ void input_poll(void)
+@@ -543,7 +619,7 @@ void input_poll(void)
          ino                  = input_get_action_but(but); // mappings[key];
          // SDL3: SDL_PRESSED constant + jbutton.state field gone; use jbutton.down (bool).
          if (ino != -1)
@@ -133,7 +149,7 @@ index 411a9a1..8d0c0a5 100644
        }
        break;
  
-@@ -552,7 +613,7 @@ void input_poll(void)
+@@ -552,7 +628,7 @@ void input_poll(void)
          Uint8 but = evt.jbutton.button;
          ino       = input_get_action_but(but); // mappings[key];
          if (ino != -1)
@@ -142,7 +158,7 @@ index 411a9a1..8d0c0a5 100644
        }
        break;
  
-@@ -590,6 +651,8 @@ void input_poll(void)
+@@ -590,6 +666,8 @@ void input_poll(void)
      }
    }
  
@@ -151,7 +167,7 @@ index 411a9a1..8d0c0a5 100644
    // handle gamepad sticks
    //
    // DOS-PORT (patch 0230 cont., Phase 3 / #40): this per-frame reset clears axis-mapped
-@@ -611,6 +674,8 @@ void input_poll(void)
+@@ -611,6 +689,8 @@ void input_poll(void)
        if (!held && mappings[i].jbut != -1 && joy &&
            SDL_GetJoystickButton(joy, mappings[i].jbut))
          held = true; // or its gameport button is down
@@ -161,17 +177,30 @@ index 411a9a1..8d0c0a5 100644
          inputs[i] = false;
      }
 diff --git a/src/input.h b/src/input.h
-index 77a8018..16b9bbf 100644
+index 77a8018..ed7d335 100644
 --- a/src/input.h
 +++ b/src/input.h
-@@ -74,6 +74,7 @@ void input_set_mappings(in_action *array);
+@@ -74,6 +74,8 @@ void input_set_mappings(in_action *array);
  // rebound (0 == no BIND_* config present == today's behavior). See input.cpp.
  int input_apply_cfg_bindings(void);
  void input_poll(void);
 +void input_clear(void); // patch 0353: all actions up, nothing waiting
++void input_after_load(void); // patch 0353: taps made during a load are dropped
  void input_close(void);
  bool buttondown(void);
  bool buttonjustpushed(void);
+diff --git a/src/main.cpp b/src/main.cpp
+index 5ea5d80..e9889f0 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -3209,6 +3209,7 @@ int main(int argc, char *argv[])
+     if (freshstart)
+       weapon_introslide();
+ 
++    input_after_load(); // patch 0353
+     gameloop();
+     game.stageboss.OnMapExit();
+     freshstart = false;
 diff --git a/src/map_system.cpp b/src/map_system.cpp
 index 2040e12..a55e4cf 100644
 --- a/src/map_system.cpp
