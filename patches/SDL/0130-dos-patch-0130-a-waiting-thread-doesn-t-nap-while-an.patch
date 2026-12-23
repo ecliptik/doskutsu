@@ -1,0 +1,97 @@
+From 8f98e9603bab63f9e5793d819d6db2c3981c54b7 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Wed, 23 Dec 2026 14:28:01 -0800
+Subject: [PATCH 130/131] dos: patch 0130 -- a waiting thread doesn't nap while
+ another is ready
+
+Why DOS needs this: threads here take turns, nothing interrupts them. The
+sound thread waits with SDL_Delay(1) between buffers, and SDL_Delay on DOS
+naps for a piece of a millisecond before it hands over. So at each turn of
+the sound thread the game stood still for that nap (0.82 ms a picture in a
+stack profile of Sand Zone on a Pentium 83).
+
+Now a thread that waits looks first whether another one is ready to run. If
+so it only checks the clock and hands over; the nap stays when nobody else
+wants the processor.
+
+SDL_HINT_DOS_DELAY_NAP=1 (environment) brings the old nap back.
+Checked in DOSBox-X: five replays, no picture and no game state differs.
+The gain on hardware is not measured yet.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/core/dos/SDL_dos_scheduler.c |  6 ++++++
+ src/core/dos/SDL_dos_scheduler.h |  3 +++
+ src/timer/dos/SDL_systimer.c     | 18 ++++++++++++++++++
+ 3 files changed, 27 insertions(+)
+
+diff --git a/src/core/dos/SDL_dos_scheduler.c b/src/core/dos/SDL_dos_scheduler.c
+index 9c0163ce1..30bac9c79 100644
+--- a/src/core/dos/SDL_dos_scheduler.c
++++ b/src/core/dos/SDL_dos_scheduler.c
+@@ -216,6 +216,12 @@ void DOS_Yield(void)
+     // else: we've been switched back to — just return
+ }
+ 
++// DOS-PORT patch SDL/0130: would DOS_Yield() hand over to another thread?
++bool DOS_OtherThreadReady(void)
++{
++    return scheduler_initialized && FindNextRunnable(current_thread) >= 0;
++}
++
+ void DOS_ExitThread(int status)
+ {
+     DOS_ThreadContext *ctx = &threads[current_thread];
+diff --git a/src/core/dos/SDL_dos_scheduler.h b/src/core/dos/SDL_dos_scheduler.h
+index 7732306aa..f697eced1 100644
+--- a/src/core/dos/SDL_dos_scheduler.h
++++ b/src/core/dos/SDL_dos_scheduler.h
+@@ -81,6 +81,9 @@ int DOS_CreateThread(int (*fn)(void *), void *arg, size_t stack_size);
+ // immediately (no-op). This is the core cooperative scheduling primitive.
+ void DOS_Yield(void);
+ 
++// DOS-PORT patch SDL/0130: true if DOS_Yield() would hand over to another thread.
++bool DOS_OtherThreadReady(void);
++
+ // Mark a thread as finished and yield. Called when a thread's entry
+ // function returns.
+ void DOS_ExitThread(int status);
+diff --git a/src/timer/dos/SDL_systimer.c b/src/timer/dos/SDL_systimer.c
+index 6c24534fe..8d89cb0a0 100644
+--- a/src/timer/dos/SDL_systimer.c
++++ b/src/timer/dos/SDL_systimer.c
+@@ -63,6 +63,18 @@ Uint64 SDL_GetPerformanceFrequency(void)
+     return (Uint64)UCLOCKS_PER_SEC;
+ }
+ 
++/* DOS-PORT patch SDL/0130: SDL_HINT_DOS_DELAY_NAP=1 (environment) brings back
++   the nap in a thread that waits while others are ready to run. */
++static bool dos_delay_always_naps(void)
++{
++    static int cached = -1;
++    if (cached < 0) {
++        const char *e = SDL_getenv("SDL_HINT_DOS_DELAY_NAP");
++        cached = (e && e[0] == '1' && e[1] == '\0') ? 1 : 0;
++    }
++    return cached == 1;
++}
++
+ void SDL_SYS_DelayNS(Uint64 ns)
+ {
+     if (ns == 0) {
+@@ -80,6 +92,12 @@ void SDL_SYS_DelayNS(Uint64 ns)
+         /* Always yield first so cooperative threads can run. */
+         DOS_Yield();
+ 
++        /* DOS-PORT patch SDL/0130: another thread wants the CPU, so don't
++           nap on its time, only look at the clock again and hand over. */
++        if (!dos_delay_always_naps() && DOS_OtherThreadReady()) {
++            continue;
++        }
++
+         /* If more than 1 ms remains, do a short sleep to avoid burning
+            100% CPU when no other threads need to run.  DJGPP's delay()
+            is a busy-wait but it does halt-loop on the PIT, which is
+-- 
+2.47.3
+

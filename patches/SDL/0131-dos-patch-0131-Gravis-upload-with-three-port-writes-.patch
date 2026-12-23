@@ -1,0 +1,77 @@
+From d35554316dca6d22b22fd1288546ad1a9c686f9d Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Wed, 23 Dec 2026 15:03:01 -0800
+Subject: [PATCH 131/131] dos: patch 0131 -- Gravis upload with three port
+ writes a byte
+
+Why DOS needs this: samples go to the UltraSound's memory byte by byte, and
+each byte took six port writes: register and value for both halves of the
+address, then the data. On the ISA bus that is about 100 KB a second on a
+Pentium 83, so a song of 400 KB took about 4 seconds to load.
+
+Interrupts are off within a burst, so the selected register and the high part
+of the address stay valid. Per byte only the low address, in two halves, and
+the data are written now: three writes.
+
+SDL_HINT_DOS_GUS_FAST_UPLOAD=0 brings back the six writes. The way for cards
+that count the address themselves is unchanged.
+Checked in DOSBox-X: 41 songs in turn, every note plays the same sample as
+before; uploading takes about half the time. Not yet tried on a real card.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/audio/dos/SDL_dosaudio_gus.c | 24 +++++++++++++++++++++++-
+ 1 file changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/src/audio/dos/SDL_dosaudio_gus.c b/src/audio/dos/SDL_dosaudio_gus.c
+index dc8503697..e7b5ba065 100644
+--- a/src/audio/dos/SDL_dosaudio_gus.c
++++ b/src/audio/dos/SDL_dosaudio_gus.c
+@@ -144,6 +144,7 @@ static Uint32 g_gus_dram_used = 0;         /* bump-allocator high-water */
+ static bool g_gus_diag = false;            /* SDL/0112 diag counters (default OFF) */
+ static bool g_gus_dma_upload = false;      /* DMA upload opt-in (default OFF -> PIO; #36) */
+ static bool g_gus_pio_autoinc = false;     /* PIO DRAM auto-increment (gus-5 #41; default OFF) */
++static bool g_gus_pio_three = true;        /* SDL/0131: 3 port writes a byte instead of 6 (default ON; SDL_HINT_DOS_GUS_FAST_UPLOAD=0) */
+ static bool g_gus_force_8bit_addr = false; /* gus-6 #42 A/B: force 8-bit voice addressing (default OFF) */
+ static bool g_gus_force_maxvol = false;    /* gus-7 #39 probe: force every voice to max volume (default OFF) */
+ static bool g_gus_reap_grace = false;      /* gus-8c #39: start-race mask guard (default OFF) */
+@@ -685,7 +686,23 @@ static void gus_upload_pio(Uint32 dram_addr, const Uint8 *src, Uint32 len)
+             burst = GUS_PIO_BURST;
+         }
+         DOS_DisableInterrupts();
+-        for (j = 0; j < burst; j++) {
++        if (g_gus_pio_three && !autoinc) {
++            /* SDL/0131: the high address and the register number stay valid
++               while interrupts are off, so per byte only the two halves of the
++               low address and the data are written. */
++            int hi = -1;
++            for (j = 0; j < burst; j++) {
++                const Uint32 a = dram_addr + i + j;
++                if ((int)(a >> 16) != hi) {
++                    hi = (int)(a >> 16);
++                    gus_w8(GUS_REG_DRAM_HI, (Uint8)(hi & 0x0F));
++                    outportb(GUS_P3X3_REGSEL(g_gus_base), GUS_REG_DRAM_LO);
++                }
++                outportb(GUS_P3X4_DATALO(g_gus_base), (Uint8)(a & 0xFF));
++                outportb(GUS_P3X5_DATAHI(g_gus_base), (Uint8)((a >> 8) & 0xFF));
++                outportb(GUS_P3X7_DRAMIO(g_gus_base), src[i + j]);
++            }
++        } else for (j = 0; j < burst; j++) {
+             if (!autoinc) {
+                 gus_set_dram_addr(dram_addr + i + j);
+             }
+@@ -924,6 +941,11 @@ bool SDL_DOSGusInit(void)
+     g_gus_diag = gus_hint_is_one("SDL_HINT_DOS_GUS_DIAG");
+     g_gus_dma_upload = gus_hint_is_one("SDL_HINT_DOS_GUS_DMA_UPLOAD");
+     g_gus_pio_autoinc = gus_hint_is_one("SDL_HINT_DOS_GUS_PIO_AUTOINC");
++    {
++        const char *f = SDL_GetHint("SDL_HINT_DOS_GUS_FAST_UPLOAD");
++        g_gus_pio_three = !(f && f[0] == '0' && f[1] == 0);
++        dos_port_dbg_log("audio: SDL/0131 GUS upload: %d port writes a byte", g_gus_pio_three ? 3 : 6);
++    }
+     g_gus_force_8bit_addr = gus_hint_is_one("SDL_HINT_DOS_GUS_FORCE_8BIT_ADDR");
+     g_gus_force_maxvol = gus_hint_is_one("SDL_HINT_DOS_GUS_FORCE_MAXVOL");
+     g_gus_reap_grace = gus_hint_is_one("SDL_HINT_DOS_GUS_REAP_GRACE");
+-- 
+2.47.3
+

@@ -1,0 +1,158 @@
+From 3cae4dcfc6e1dfa88e6c0a5230574d9631e68ddb Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Wed, 23 Dec 2026 15:26:15 -0800
+Subject: [PATCH 367/369] patch 0367 -- objects far off the screen are passed
+ over, and so is an empty damage pass
+
+At each tick the list of visible objects read frame, direction and drawing point
+of every object of the room. An object farther from the screen than any sprite
+reaches (measured once over all sprites) is now out by its position alone.
+And the pass that deals collected damage at the end of a tick runs only when
+something was hit in that tick.
+Strict-"0" killswitch: SDL_HINT_DOS_OBJECT_SKIP=0. Not yet measured on hardware.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/ObjManager.cpp     | 12 ++++++++++++
+ src/game.cpp           | 40 ++++++++++++++++++++++++++++++++++++++--
+ src/graphics/Sprites.h |  1 +
+ src/object.cpp         |  2 ++
+ 4 files changed, 53 insertions(+), 2 deletions(-)
+
+diff --git a/src/ObjManager.cpp b/src/ObjManager.cpp
+index 3632349..3bbef46 100644
+--- a/src/ObjManager.cpp
++++ b/src/ObjManager.cpp
+@@ -1,6 +1,7 @@
+ 
+ #include "ObjManager.h"
+ 
++#include <cstdlib>
+ #include <cstring>
+ 
+ #include "autogen/sprites.h"
+@@ -135,6 +136,8 @@ void c------------------------------() {}
+ */
+ 
+ // update the blocked states of all objects
++extern bool delayed_damage_waiting; // patch 0367
++
+ // patch 0366
+ extern bool block_quick_on();
+ inline bool Object::ReuseBlockStates()
+@@ -416,6 +419,15 @@ void Objects::RunAfterMove(void)
+     }
+   }
+ 
++  // patch 0367: most ticks nothing was hit, and then this pass has nothing to do
++  static const bool skip = []() {
++    const char *e = std::getenv("SDL_HINT_DOS_OBJECT_SKIP");
++    return !(e && e[0] == '0' && e[1] == 0);
++  }();
++  if (skip && !delayed_damage_waiting)
++    return;
++  delayed_damage_waiting = false;
++
+   // deal summary bullet damage at the end of the frame
+   FOREACH_OBJECT(o)
+   {
+diff --git a/src/game.cpp b/src/game.cpp
+index 7889a14..46b3455 100644
+--- a/src/game.cpp
++++ b/src/game.cpp
+@@ -1,6 +1,8 @@
+ 
+ #include "game.h"
+ 
++#include <algorithm>
++#include <cstdlib>
+ #include <climits>  // patch 0099 (wave 23.7): INT_MIN sentinel for stationary tracker
+ 
+ #include "ObjManager.h"
+@@ -1064,18 +1066,52 @@ void c------------------------------() {}
+ // MdsObjectLoopTimer loop) -- the scr_x/scr_y math + the 4-way bounds
+ // check are duplicated here DELIBERATELY: DrawScene is the FT=0
+ // byte-identity-critical path and is left 100% untouched.
++// patch 0367: how far any sprite can reach from its object's position. An object
++// farther off the screen than that is out without a look into its sprite.
++// SDL_HINT_DOS_OBJECT_SKIP=0 disables.
++static int _sprite_reach()
++{
++  static const int reach = []() {
++    const char *e = std::getenv("SDL_HINT_DOS_OBJECT_SKIP");
++    const bool on = !(e && e[0] == '0' && e[1] == 0);
++    LOG_INFO("object: far objects and empty damage pass skipped {} (SDL_HINT_DOS_OBJECT_SKIP=0 disables)",
++             on ? "ENABLED (default)" : "DISABLED");
++    if (!on)
++      return 1 << 24;
++    int m = 0;
++    const Sprites &all = Renderer::getInstance()->sprites;
++    for (int i = 0; i < all.count(); ++i) // the places behind the last loaded sprite are never set
++    {
++      const SIFSprite &s = all.sprites[i];
++      int d = 0;
++      for (int f = 0; f < s.nframes; ++f)
++        for (int k = 0; k < s.ndirs; ++k)
++          d = std::max({d, std::abs((int)s.frame[f].dir[k].drawpoint.x), std::abs((int)s.frame[f].dir[k].drawpoint.y)});
++      m = std::max(m, d + std::max(s.w, s.h));
++    }
++    return m;
++  }();
++  return reach;
++}
++
+ static void _build_onscreen_objects_list(void)
+ {
+   Renderer *r      = Renderer::getInstance();
+   nOnscreenObjects = 0;
++  const int reach = _sprite_reach(), left = map.displayed_xscroll / CSFI, top = map.displayed_yscroll / CSFI;
+ 
+   for (Object *o = lowestobject; o != NULL; o = o->higher)
+   {
+     if (o == player)
+       continue;  // player is handled specially, never in onscreen_objects
+ 
+-    int scr_x = (o->x / CSFI) - (map.displayed_xscroll / CSFI);
+-    int scr_y = (o->y / CSFI) - (map.displayed_yscroll / CSFI);
++    int scr_x = (o->x / CSFI) - left;
++    int scr_y = (o->y / CSFI) - top;
++    if (scr_x > r->screenWidth + reach || scr_x < -reach || scr_y > r->screenHeight + 26 + reach || scr_y < -reach)
++    {
++      o->onscreen = false;
++      continue;
++    }
+     scr_x -= r->sprites.sprites[o->sprite].frame[o->frame].dir[o->dir].drawpoint.x;
+     scr_y -= r->sprites.sprites[o->sprite].frame[o->frame].dir[o->dir].drawpoint.y;
+ 
+diff --git a/src/graphics/Sprites.h b/src/graphics/Sprites.h
+index b1cde3f..eb702ba 100644
+--- a/src/graphics/Sprites.h
++++ b/src/graphics/Sprites.h
+@@ -63,6 +63,7 @@ public:
+   void drawSpriteRepeatingX(int x, int y, int s, int frame, int wd);
+ 
+   SIFSprite sprites[MAX_SPRITES];
++  int count() const { return _num_sprites; } // patch 0367: sprites loaded
+ 
+ private:
+   Surface *_spritesheets[MAX_SPRITESHEETS];
+diff --git a/src/object.cpp b/src/object.cpp
+index 43b909b..677a767 100644
+--- a/src/object.cpp
++++ b/src/object.cpp
+@@ -864,10 +864,12 @@ void c------------------------------() {}
+ 
+ // deals damage to the object.
+ // actual summary damage is appplied at the end of the frame
++bool delayed_damage_waiting = false; // patch 0367: some object has `damaged` set
+ void Object::DealDelayedDamage(int dmg, Object *shot)
+ {
+   Object *const &o = this;
+   o->damaged += dmg;
++  delayed_damage_waiting = true;
+   o->whohit = shot;
+ }
+ 
+-- 
+2.47.3
+

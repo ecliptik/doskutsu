@@ -1,0 +1,62 @@
+From 88cd7d315d7b3edcb83ad1a1493029f87071bd60 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Wed, 23 Dec 2026 14:52:12 -0800
+Subject: [PATCH 365/369] patch 0365 -- Gravis: silence at the end of an effect
+ isn't uploaded
+
+Exact digital silence at the end of the effects took 24 KB of the card, which is
+what the instruments of patch 0364 lacked. The same 66 effects are loaded as
+before. The propeller loops over its whole length and stays as it is.
+Same killswitch as 0364, from the environment: SDL_HINT_DOS_GUS_KEEP=0.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/sound/Pixtone.cpp | 18 ++++++++++++++++--
+ 1 file changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/src/sound/Pixtone.cpp b/src/sound/Pixtone.cpp
+index 66ff4f5..415a5bd 100644
+--- a/src/sound/Pixtone.cpp
++++ b/src/sound/Pixtone.cpp
+@@ -824,6 +824,13 @@ static int gus_sfx_gain_pct();
+ // the GF1 card's DRAM as 8-bit UNSIGNED mono @ 22050 Hz. Replaces init() on the
+ // AUDIO_BACKEND=gus path (no SDL3_mixer device exists). Runs in main-loop init
+ // context (file I/O + synth are fine here, not the IRQ note path).
++// patch 0365: strict-"0" killswitch, together with patch 0364's.
++static bool gus_trim_effects()
++{
++  const char *e = std::getenv("SDL_HINT_DOS_GUS_KEEP");
++  return !(e && e[0] == '0' && e[1] == 0);
++}
++
+ bool Pixtone::initGusSfx()
+ {
+   if (_inited)
+@@ -1023,7 +1030,14 @@ bool Pixtone::initGusSfx()
+           LOG_INFO("gus SFX diag: fx{:02x} (slot {}) synth_size={} upload_len={} "
+                    "sfx_used={} -> uploading...", slot, slot,
+                    (unsigned)snd.final_size, (unsigned)n, (unsigned)sfx_used);
+-        const uint32_t addr = SDL_DOSGusUploadSample(tmp, n, 0 /*is16bit*/);
++        // patch 0365: exact digital silence at the end is not uploaded: 24 KB in
++        // all, which is what the songs' instruments lacked. The propeller loops
++        // over its whole length. The budget above still counts the full length,
++        // so the same effects are loaded.
++        uint32_t up = n;
++        if (gus_trim_effects() && slot != 58 /* SND_PROPELLOR */)
++          while (up > 64 && tmp[up - 1] == 0x80) --up;
++        const uint32_t addr = SDL_DOSGusUploadSample(tmp, up, 0 /*is16bit*/);
+         // patch 0247 (#38 bracket diag): logged IMMEDIATELY after UploadSample
+         // returns -- brackets the crash. g2k gus-4 crashed at fx6d/slot 109 with
+         // NEITHER the render-OOM nor budget guard firing (it's under budget +
+@@ -1040,7 +1054,7 @@ bool Pixtone::initGusSfx()
+         if (addr != SDL_DOSGUS_BAD_ADDR)
+         {
+           _sound_fx[slot].gus_dram_addr = addr;
+-          _sound_fx[slot].gus_len       = n;
++          _sound_fx[slot].gus_len       = up;
+           _sound_fx[slot].gus_resident  = true;
+           ++uploaded;
+           sfx_used += n;  // music-priority budget accounting
+-- 
+2.47.3
+

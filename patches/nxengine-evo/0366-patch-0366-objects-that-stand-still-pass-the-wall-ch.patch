@@ -1,0 +1,124 @@
+From 82d7e419304e29ca577dd037f293c1f5c8dd2fab Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Wed, 23 Dec 2026 15:25:57 -0800
+Subject: [PATCH 366/369] patch 0366 -- objects that stand still pass the wall
+ check by one comparison
+
+Sand Zone has 162 objects, and most of them stand where they stood a tick ago.
+Patch 0352 already reuses their answers, but behind a long function. The pass
+over all objects now compares place, sprite, map and kind of blocking in line
+and copies the four answers as one word. The player and shots go the old way.
+Strict-"0" killswitch: SDL_HINT_DOS_BLOCK_QUICK=0. Not yet measured on hardware.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/ObjManager.cpp | 25 +++++++++++++++++++++++++
+ src/object.cpp     | 17 +++++++++++++++++
+ src/object.h       | 10 +++++++++-
+ 3 files changed, 51 insertions(+), 1 deletion(-)
+
+diff --git a/src/ObjManager.cpp b/src/ObjManager.cpp
+index 2781f78..3632349 100644
+--- a/src/ObjManager.cpp
++++ b/src/ObjManager.cpp
+@@ -1,6 +1,8 @@
+ 
+ #include "ObjManager.h"
+ 
++#include <cstring>
++
+ #include "autogen/sprites.h"
+ #include "common/llist.h"
+ #include "game.h"
+@@ -133,9 +135,32 @@ void c------------------------------() {}
+ */
+ 
+ // update the blocked states of all objects
++// patch 0366
++extern bool block_quick_on();
++inline bool Object::ReuseBlockStates()
++{
++  if (block_memo.sprite != sprite || block_memo.x != x / CSFI || block_memo.y != y / CSFI ||
++      block_memo.have != ALLDIRMASK || block_memo.tiles != map_tiles_version)
++    return false;
++  if (block_memo.mask != ((flags & FLAG_IGNORETILE44) ? TA_SOLID_PLAYER : TA_SOLID_NPC) ||
++      block_memo.follow_slope != ((nxflags & NXFLAG_FOLLOW_SLOPE) != 0) ||
++      (type >= OBJ_SHOTS_START && type <= OBJ_SHOTS_END) || this == player)
++    return false;
++  std::memcpy(block, block_memo.all, 4);
++  return true;
++}
++
+ void Objects::UpdateBlockStates(void)
+ {
++  const bool quick = block_quick_on();
+   Object *o = firstobject;
++  while (quick && o)
++  {
++    std::memcpy(o->lastblock, o->block, 4);
++    if (!o->ReuseBlockStates())
++      o->UpdateBlockStates(ALLDIRMASK);
++    o = o->next;
++  }
+   while (o)
+   {
+     o->lastblockl = o->blockl;
+diff --git a/src/object.cpp b/src/object.cpp
+index 4201201..43b909b 100644
+--- a/src/object.cpp
++++ b/src/object.cpp
+@@ -446,6 +446,23 @@ static bool _block_memo_on()
+   return v;
+ }
+ 
++// DOS-PORT (patch 0366): the short way for the pass over all objects. Most of
++// them (162 in Sand Zone) stand where they stood a tick ago: then all four
++// answers of patch 0352 are valid and are copied as one word. False: use
++// UpdateBlockStates(). The player and shots have rules of their own.
++// SDL_HINT_DOS_BLOCK_QUICK=0 disables.
++bool block_quick_on()
++{
++  static const bool v = []() {
++    const char *e = std::getenv("SDL_HINT_DOS_BLOCK_QUICK");
++    const bool on = !(e && e[0] == '0' && e[1] == 0) && _block_memo_on();
++    LOG_INFO("object: short wall check for standing objects {} (SDL_HINT_DOS_BLOCK_QUICK=0 disables)",
++             on ? "ENABLED (default)" : "DISABLED");
++    return on;
++  }();
++  return v;
++}
++
+ void Object::UpdateBlockStates(uint8_t updatemask)
+ {
+   Object *const &o  = this;
+diff --git a/src/object.h b/src/object.h
+index d9dde52..ebef69c 100644
+--- a/src/object.h
++++ b/src/object.h
+@@ -63,6 +63,7 @@ public:
+   // ---------------------------------------
+ 
+   void UpdateBlockStates(uint8_t updatemask);
++  bool ReuseBlockStates(); // patch 0366
+   void SetBlockForSolidBrick(uint8_t updatemask);
+   int GetBlockingType();
+ 
+@@ -198,7 +199,14 @@ public:
+     int sprite, mask;
+     bool follow_slope;
+     uint8_t have; // LEFTMASK etc. of the answers below
+-    uint8_t l, r, u, d;
++    union // in the order of block[] above
++    {
++      struct
++      {
++        uint8_t r, l, u, d;
++      };
++      uint8_t all[4];
++    };
+   } block_memo;
+ 
+   // line 4
+-- 
+2.47.3
+

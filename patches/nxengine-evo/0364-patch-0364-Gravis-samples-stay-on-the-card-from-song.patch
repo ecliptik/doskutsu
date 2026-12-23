@@ -1,0 +1,428 @@
+From 646d057ae007674af80acdd68c3273031679ec67 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Wed, 23 Dec 2026 14:52:12 -0800
+Subject: [PATCH 364/369] patch 0364 -- Gravis: samples stay on the card from
+ song to song
+
+At every song start the backend emptied the card's music memory, read all
+instruments of the song again and wrote them byte by byte: a standstill of
+several seconds on real hardware, also in play. It also loaded instruments a
+song names but never plays, and samples of pitch ranges no note uses. The
+percussion comes last and found the card full, so the open hi-hat was silent in
+some songs.
+
+- Only samples that a note of the song really plays are loaded, less what lies
+  behind the loop. Percussion notes that use the same file share its sample.
+- At the first song everything the shipped set (orgmid2) plays is loaded: 14
+  instruments, 408 KB (GusSongNotes.h, made by a script). Later songs load nothing.
+- A song from another set, or a card or patch files that can't hold it all: only
+  what is missing is loaded at the song, and the card is emptied first if it doesn't fit.
+- The log says per song how many files and KB, and how long reading and uploading took.
+
+Strict-"0" killswitch: SDL_HINT_DOS_GUS_KEEP=0. Not yet measured on hardware.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/sound/GusSongNotes.h     |  35 +++++++
+ src/sound/MidiBackendGus.cpp | 180 ++++++++++++++++++++++++++++++++++-
+ src/sound/MidiBackendGus.h   |  20 +++-
+ src/sound/MidiScheduler.cpp  |  16 ++++
+ src/sound/MidiScheduler.h    |   5 +
+ 5 files changed, 250 insertions(+), 6 deletions(-)
+ create mode 100644 src/sound/GusSongNotes.h
+
+diff --git a/src/sound/GusSongNotes.h b/src/sound/GusSongNotes.h
+new file mode 100644
+index 0000000..7bcc96d
+--- /dev/null
++++ b/src/sound/GusSongNotes.h
+@@ -0,0 +1,35 @@
++// Made by a script from data/orgmid2/*.mid (patch 0364): the notes each instrument plays in all
++// songs, one bit per MIDI note. program: 0-127 melodic, 128 + note for percussion. The order packs
++// the samples of the usual Gravis patch set into what the effects leave of 1 MB.
++#ifndef GUS_SONG_NOTES_H
++#define GUS_SONG_NOTES_H
++
++#include <cstdint>
++
++struct GusSongNotes
++{
++  std::uint8_t program;
++  std::uint8_t notes[16];
++};
++
++// Card memory they take with that patch set, gaps included.
++static const std::uint32_t GUS_SONG_BYTES = 418314;
++
++static const GusSongNotes GUS_SONG_NOTES[] = {
++  {174, {0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}}, // hihatop, 32 songs
++  { 65, {0x00, 0x00, 0x00, 0xf0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, 0x00, 0x00, 0x00, 0x00}}, // altosax, 33 songs
++  {170, {0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}}, // hihatcl, 36 songs
++  { 73, {0x00, 0x00, 0x00, 0xa8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x1f, 0x00, 0x00, 0x00}}, // flute, 39 songs
++  { 82, {0x00, 0x00, 0x00, 0xc0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x2d, 0x00, 0x00, 0x00, 0x00}}, // calliope, 40 songs
++  {166, {0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}}, // snare1, 38 songs
++  {  0, {0x00, 0x00, 0x00, 0xa0, 0x58, 0xff, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xdf, 0x01, 0x00, 0x00, 0x00}}, // acpiano, 30 songs
++  {173, {0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}}, // tommid2, 10 songs
++  { 80, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xbf, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}}, // sqrwave, 2 songs
++  { 89, {0x00, 0x00, 0x00, 0xe0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x17, 0x0e, 0x00, 0x00, 0x00}}, // warmpad, 33 songs
++  {  4, {0x00, 0x00, 0x00, 0x00, 0xfd, 0xf7, 0xff, 0xff, 0xff, 0xff, 0xff, 0x29, 0x05, 0x00, 0x00, 0x00}}, // epiano1, 11 songs
++  { 32, {0x00, 0x00, 0x00, 0x00, 0x3e, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x0e, 0x00, 0x00, 0x00, 0x00}}, // acbass, 18 songs
++  {163, {0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}}, // kick1, 37 songs
++  {167, {0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}}, // claps, 2 songs
++};
++
++#endif
+diff --git a/src/sound/MidiBackendGus.cpp b/src/sound/MidiBackendGus.cpp
+index 6c8ccbf..7c7ee8b 100644
+--- a/src/sound/MidiBackendGus.cpp
++++ b/src/sound/MidiBackendGus.cpp
+@@ -12,6 +12,7 @@
+  */
+ 
+ #include "MidiBackendGus.h"
++#include "GusSongNotes.h"
+ 
+ #include "../Utils/Logger.h"
+ 
+@@ -244,6 +245,16 @@ MidiBackendGus::MidiBackendGus()
+              GUS_MAX_SUBSAMPLES);
+   }
+ 
++  // patch 0364: strict-"0" killswitch for keeping samples on the card.
++  {
++    const char *_k = SDL_GetHint("SDL_HINT_DOS_GUS_KEEP");
++    if (!_k) _k = std::getenv("SDL_HINT_DOS_GUS_KEEP");
++    _keep = !(_k && _k[0] == '0' && _k[1] == '\0');
++    LOG_INFO("gus backend: samples stay on the card from song to song: {} "
++             "(SDL_HINT_DOS_GUS_KEEP=0 turns this off)",
++             _keep ? "ENABLED (default)" : "DISABLED");
++  }
++
+   // DPMI-lock the whole instance: under the PIT pump the IRQ-0 ISR's
+   // tick_isr -> note_on/off reads _voices / _mel / _drum / _note_freq /
+   // channel arrays. Gate on the SHARED pump predicate, mirroring
+@@ -278,9 +289,11 @@ MidiBackendGus::~MidiBackendGus()
+ // ============================================================================
+ 
+ bool MidiBackendGus::_upload_pat(const char *base_name, bool is_drum,
+-                                 PatSample *out)
++                                 PatSample *out, const std::uint8_t *notes)
+ {
++  _full = false;
+   if (!base_name || !out) return false;
++  const std::uint64_t t_start = SDL_GetTicksNS();
+ 
+   const char *ultradir = SDL_GetHint("SDL_HINT_DOS_GUS_ULTRADIR");
+   if (!ultradir || ultradir[0] == '\0') ultradir = "C:\\ULTRASND";
+@@ -450,6 +463,8 @@ bool MidiBackendGus::_upload_pat(const char *base_name, bool is_drum,
+     if (ncand >= (int)(sizeof(cand) / sizeof(cand[0]))) break;
+   }
+   std::fclose(fp);
++  _t_read += SDL_GetTicksNS() - t_start;
++  ++_n_files;
+ 
+   if (ncand == 0)
+   {
+@@ -482,17 +497,57 @@ bool MidiBackendGus::_upload_pat(const char *base_name, bool is_drum,
+   bool       capped = false;
+   if (want > GUS_MAX_SUBSAMPLES) { want = GUS_MAX_SUBSAMPLES; capped = true; }
+ 
+-  out->resident = false;
+-  out->nsub     = 0;
++  // patch 0364: which of them do the notes play? The same choice as
++  // _pick_subsample makes among all of them, so note_on finds the same sample.
++  std::uint32_t play = (want >= 32) ? 0xFFFFFFFFu : ((1u << want) - 1u);
++  if (notes)
++  {
++    play = 0;
++    for (int n = 0; n < 128; ++n)
++    {
++      if (!((notes[n >> 3] >> (n & 7)) & 1)) continue;
++      int best = -1, near = 0, dist = 1000;
++      for (int k = 0; k < want && best < 0; ++k)
++      {
++        const Cand &c = cand[order[k]];
++        if (n >= (int)c.low_note && n <= (int)c.high_note) best = k;
++        const int d = ((int)c.root_note > n) ? (int)c.root_note - n : n - (int)c.root_note;
++        if (d < dist) { dist = d; near = k; }
++      }
++      play |= 1u << (want == 1 ? 0 : (best >= 0 ? best : near));
++    }
++    for (int i = 0; i < (int)out->nsub; ++i) play &= ~(1u << out->sub[i].order);
++  }
++  else
++  {
++    out->resident = false;
++    out->nsub     = 0;
++  }
++
+   for (int k = 0; k < want; ++k)
+   {
++    if (!((play >> k) & 1u)) continue;
+     const Cand &c = cand[order[k]];
++    // patch 0364: the voice never plays past loop_end; a few bytes more for the
++    // card's interpolation.
++    std::uint32_t len = c.data_size;
++    if (notes && c.loop_end + 8 < len) len = (c.loop_end + 8 + 1) & ~1u;
++    const std::uint64_t t_up = SDL_GetTicksNS();
+     const std::uint32_t addr =
+-        SDL_DOSGusUploadSample(c.pcm, c.data_size,
++        SDL_DOSGusUploadSample(c.pcm, len,
+                                (c.flags & SDL_DOSGUS_16BIT) ? 1 : 0);
++    _t_upload += SDL_GetTicksNS() - t_up;
+     if (addr == SDL_DOSGUS_BAD_ADDR)
++    {
++      _full = true;
+       break;  // DRAM exhausted -- keep the central samples already resident
+-    SubSample &ss  = out->sub[out->nsub++];
++    }
++    _n_bytes += len;
++    int at = out->nsub++;
++    if (notes)  // keep them in the .pat's order
++      for (; at > 0 && out->sub[at - 1].order > k; --at) out->sub[at] = out->sub[at - 1];
++    SubSample &ss  = out->sub[at];
++    ss.order       = (std::uint8_t)k;
+     ss.dram_addr   = addr;
+     ss.data_size   = c.data_size;
+     ss.loop_start  = c.loop_start;
+@@ -508,6 +563,12 @@ bool MidiBackendGus::_upload_pat(const char *base_name, bool is_drum,
+   for (int i = 0; i < ncand; ++i) std::free(cand[i].pcm);
+ 
+   out->resident = (out->nsub > 0);
++  if (notes)
++  {
++    if (_full) return false;  // the caller makes room and starts again
++    for (int i = 0; i < 16; ++i) out->notes[i] |= notes[i];
++    return true;
++  }
+   if (!out->resident)
+   {
+     LOG_WARN("gus backend: '{}.pat' DRAM upload failed (full?); instrument "
+@@ -839,6 +900,63 @@ void MidiBackendGus::on_song_start()
+              "residency preserves [0,{}); music uploads above it).",
+              (unsigned)_persist_mark, (unsigned)_persist_mark);
+   }
++  _t_read = _t_upload = 0;
++  _n_files = _n_bytes = 0;
++
++  if (_keep)
++  {
++    for (int ch = 0; ch < MIDI_CHANNELS; ++ch)
++    {
++      _channel_program[ch]    = 0;
++      _channel_volume[ch]     = 100;
++      _channel_expression[ch] = 127;
++      _channel_pan[ch]        = 64;
++    }
++    static std::uint8_t mel[128][16], drum[16];
++    MidiScheduler::getInstance()->collect_song_notes(mel, drum);
++    if (!_preloaded)
++    {
++      // At the first song: everything the shipped song set (orgmid2) plays, so
++      // that no later song has to load anything. A song from another set, or a
++      // card or patch files that can't hold it all, load at the song itself.
++      _preloaded = true;
++      _forget_samples();
++      SDL_DOSGusState sp;
++      std::uint8_t more = (SDL_DOSGusGetState(&sp) && sp.valid && sp.dram_size - sp.dram_used >= GUS_SONG_BYTES) ? 0 : 1;
++      for (int p = 0; p < 128; ++p)
++        for (int i = 0; i < 16; ++i)
++        {
++          std::uint8_t have = 0;
++          for (const GusSongNotes &g : GUS_SONG_NOTES)
++            if (g.program == p) have = g.notes[i];
++          more |= mel[p][i] & ~have;
++        }
++      if (!more)
++        for (const GusSongNotes &g : GUS_SONG_NOTES)
++        {
++          const bool d = g.program >= 128;
++          const int  i = g.program & 127;
++          _upload_pat(d ? _drum_patch_name(i) : _melodic_patch_name(i), d, d ? &_drum[i] : &_mel[i], g.notes);
++          if (_full) break;
++        }
++    }
++    bool again = false, fits = _load_missing(mel, drum, false);
++    if (!fits)
++    {
++      again = true;
++      _forget_samples();
++      SDL_DOSGusResetDram(_persist_mark);
++      fits = _load_missing(mel, drum, true);
++    }
++    SDL_DOSGusState sk;
++    const unsigned kb = (SDL_DOSGusGetState(&sk) && sk.valid) ? (unsigned)(sk.dram_used / 1024) : 0;
++    LOG_INFO("gus backend: on_song_start -- {} files read, {} KB uploaded ({} ms reading, {} ms "
++             "uploading), {} KB of the card in use{}{}",
++             _n_files, _n_bytes / 1024, (unsigned)(_t_read / 1000000), (unsigned)(_t_upload / 1000000),
++             kb, again ? ", made room first" : "", fits ? "" : "; NOT EVERYTHING FITS, some notes are silent");
++    return;
++  }
++
+   // Free the previous song's .pat region while preserving the SFX bank. Stop
+   // voices FIRST (above) so none reads the freed DRAM (R3 single-owner rule).
+   SDL_DOSGusResetDram(_persist_mark);
+@@ -884,6 +1002,8 @@ void MidiBackendGus::on_song_start()
+   SDL_DOSGusState st;
+   const unsigned used_kb =
+       (SDL_DOSGusGetState(&st) && st.valid) ? (unsigned)(st.dram_used / 1024) : 0;
++  LOG_INFO("gus backend: {} files read, {} KB uploaded ({} ms reading, {} ms uploading)", _n_files,
++           _n_bytes / 1024, (unsigned)(_t_read / 1000000), (unsigned)(_t_upload / 1000000));
+   LOG_INFO("gus backend: on_song_start -- uploaded {} instruments ({} "
+            "missing/silent) into {} KB DRAM for this song; {} subsamples "
+            "resident, {} instrument(s) K-capped/DRAM-truncated (multisample {}).",
+@@ -891,6 +1011,56 @@ void MidiBackendGus::on_song_start()
+            _multisample ? "on" : "off");
+ }
+ 
++void MidiBackendGus::_forget_samples()
++{
++  std::memset(_mel, 0, sizeof(_mel));
++  std::memset(_drum, 0, sizeof(_drum));
++}
++
++bool MidiBackendGus::_load_missing(const std::uint8_t mel[128][16], const std::uint8_t drum[16], bool all)
++{
++  bool fits = true;
++  _full = false;
++  for (int p = 0; p < 128; ++p)
++  {
++    bool miss = false;
++    for (int i = 0; i < 16; ++i) miss |= (mel[p][i] & ~_mel[p].notes[i]) != 0;
++    if (!miss || _upload_pat(_melodic_patch_name(p), false, &_mel[p], mel[p])) continue;
++    if (_full)
++    {
++      if (!all) return false;
++      fits = false;
++      continue;
++    }
++    for (int i = 0; i < 16; ++i) _mel[p].notes[i] |= mel[p][i];  // no such file: silent, don't look again
++  }
++  for (int n = 0; n < 128; ++n)
++  {
++    if (!((drum[n >> 3] >> (n & 7)) & 1) || ((_drum[n].notes[n >> 3] >> (n & 7)) & 1)) continue;
++    std::uint8_t bit[16] = {0};
++    bit[n >> 3] = (std::uint8_t)(1 << (n & 7));
++    // Notes outside the percussion range share the sample of its first or last note.
++    int same = -1;
++    for (int m = 0; m < 128 && same < 0; ++m)
++      if (m != n && _drum[m].resident && _drum_patch_name(m) == _drum_patch_name(n)) same = m;
++    if (same >= 0)
++    {
++      _drum[n] = _drum[same];
++      std::memcpy(_drum[n].notes, bit, 16);
++      continue;
++    }
++    if (_upload_pat(_drum_patch_name(n), true, &_drum[n], bit)) continue;
++    if (_full)
++    {
++      if (!all) return false;
++      fits = false;
++      continue;
++    }
++    _drum[n].notes[n >> 3] |= bit[n >> 3];
++  }
++  return fits;
++}
++
+ void MidiBackendGus::on_song_stop()
+ {
+   if (!_ready) return;
+diff --git a/src/sound/MidiBackendGus.h b/src/sound/MidiBackendGus.h
+index 9c994d7..5610149 100644
+--- a/src/sound/MidiBackendGus.h
++++ b/src/sound/MidiBackendGus.h
+@@ -107,6 +107,7 @@ private:
+     std::uint8_t  low_note;     // inclusive MIDI-note range this sample covers
+     std::uint8_t  high_note;    // (from the .pat low_freq/high_freq fields)
+     std::uint8_t  root_note;    // sample's root MIDI note (nearest-root fallback)
++    std::uint8_t  order;        // patch 0364: place in the .pat's upload order
+   };
+ 
+   // A resident GM program / drum note: one or more SubSamples. note_on (IRQ)
+@@ -117,6 +118,7 @@ private:
+     bool          resident;     // >=1 subsample uploaded + ready
+     std::uint8_t  nsub;         // number of resident subsamples (1..GUS_MAX_SUBSAMPLES)
+     SubSample     sub[GUS_MAX_SUBSAMPLES];
++    std::uint8_t  notes[16];    // patch 0364: notes whose sample is on the card, one bit each
+   };
+ 
+   // Per-voice mirror. The driver owns the hardware pool (AllocVoice/StopVoice);
+@@ -143,7 +145,15 @@ private:
+   // Load + upload one .pat into DRAM (MAIN-LOOP context only -- file I/O). On
+   // success fills *out and returns true; on miss/OOM logs + returns false.
+   // `is_drum` selects the drum vs melodic name table + pitch handling.
+-  bool _upload_pat(const char *base_name, bool is_drum, PatSample *out);
++  // patch 0364: with `notes` (one bit per MIDI note) only the samples those notes
++  // play are uploaded, less what lies behind the loop, next to what *out has.
++  bool _upload_pat(const char *base_name, bool is_drum, PatSample *out,
++                   const std::uint8_t *notes = nullptr);
++
++  // patch 0364: load what `mel`/`drum` need and the card doesn't have. Returns
++  // false if something doesn't fit: at once, or with `all` after loading the rest.
++  bool _load_missing(const std::uint8_t mel[128][16], const std::uint8_t drum[16], bool all);
++  void _forget_samples();
+ 
+   // Reap one-shot voices the hardware finished (voice_active_mask), then return
+   // a free voice, else LRU-steal. Returns a voice id in [0,_num_voices).
+@@ -196,6 +206,14 @@ private:
+   // clean g2k A/B and as the low-DRAM SETUP "GUS high fidelity" off state. Read
+   // in _upload_pat (main-loop) only -- note_on just walks the resident sub[].
+   bool          _multisample = true;
++
++  // patch 0364: samples stay on the card from song to song. Default on;
++  // SDL_HINT_DOS_GUS_KEEP=0 loads every song from scratch as before.
++  bool          _keep = true;
++  bool          _preloaded = false;
++  bool          _full = false;     // the last upload didn't fit
++  std::uint64_t _t_read = 0, _t_upload = 0;  // ns, this song (logged)
++  std::uint32_t _n_files = 0, _n_bytes = 0;
+   // Per-song multisample accounting for the always-on on_song_start summary
+   // (reset at the top of on_song_start; no silent caps, per discipline).
+   std::uint32_t _ms_sub_total = 0;  // total subsamples uploaded this song
+diff --git a/src/sound/MidiScheduler.cpp b/src/sound/MidiScheduler.cpp
+index 336cd30..f4eb73a 100644
+--- a/src/sound/MidiScheduler.cpp
++++ b/src/sound/MidiScheduler.cpp
+@@ -441,6 +441,22 @@ void MidiScheduler::collect_song_instruments(std::uint8_t mel_used[128],
+   }
+ }
+ 
++void MidiScheduler::collect_song_notes(std::uint8_t mel[128][16], std::uint8_t drum[16]) const
++{
++  std::memset(mel, 0, 128 * 16);
++  std::memset(drum, 0, 16);
++  std::uint8_t program[16] = {0};
++  for (int pass = 0; pass < 2; ++pass)
++    for (const MidiEvent &ev : _events)
++    {
++      const int ch = ev.channel & 15, d = ev.data1 & 127;
++      if (ev.type == EventType::PROGRAM_CHANGE)
++        program[ch] = (std::uint8_t)d;
++      else if (ev.type == EventType::NOTE_ON && ev.data2 != 0)
++        (ch == 9 ? drum : mel[program[ch]])[d >> 3] |= (std::uint8_t)(1 << (d & 7));
++    }
++}
++
+ void MidiScheduler::silence_for_shutdown()
+ {
+   // Patch 0136 (wave 42): pre-SoundManager-teardown explicit silence.
+diff --git a/src/sound/MidiScheduler.h b/src/sound/MidiScheduler.h
+index 4fd7b4f..03a6eb9 100644
+--- a/src/sound/MidiScheduler.h
++++ b/src/sound/MidiScheduler.h
+@@ -232,6 +232,11 @@ public:
+   void collect_song_instruments(std::uint8_t mel_used[128],
+                                 std::uint8_t drum_used[128]) const;
+ 
++  // patch 0364: which notes each program really plays, one bit per note
++  // (mel[p][n >> 3] bit n & 7; drum likewise). Walks the song twice, because
++  // it loops and a channel keeps its program across the loop.
++  void collect_song_notes(std::uint8_t mel[128][16], std::uint8_t drum[16]) const;
++
+ protected:
+   friend class Singleton<MidiScheduler>;
+ 
+-- 
+2.47.3
+
