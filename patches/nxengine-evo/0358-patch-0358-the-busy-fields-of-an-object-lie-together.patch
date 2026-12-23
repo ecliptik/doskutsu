@@ -1,0 +1,214 @@
+From 1312e75daa88c9d48cd2c2d1cd72f20b6042cd76 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Wed, 23 Dec 2026 08:26:33 -0800
+Subject: [PATCH 358/358] patch 0358 -- the busy fields of an object lie
+ together
+
+Every pass over the objects of a map used to fetch about five cache lines per
+object. The fields all passes need now fill the first three lines, and objects
+start on a line. No behaviour change; nothing in the code depends on the order
+(no memset, memcpy or offset over an object apart from whole assignments and the
+union at the end, which keeps its shape).
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/object.h | 142 ++++++++++++++++++++++++++++++---------------------
+ 1 file changed, 84 insertions(+), 58 deletions(-)
+
+diff --git a/src/object.h b/src/object.h
+index 5504f67..d9dde52 100644
+--- a/src/object.h
++++ b/src/object.h
+@@ -2,6 +2,9 @@
+ #define _OBJECT_H
+ #include "floattext.h"
+ #include "siflib/sif.h"
++#include <cstddef>
++#include <cstdint>
++#include <new>
+ // used in SpawnXP
+ #define XP_SMALL_AMT 1
+ #define XP_MED_AMT 5
+@@ -12,6 +15,20 @@ class Object
+ public:
+   virtual ~Object() {} // REQUIRED for subclasses (e.g. Player)
+ 
++  // patch 0358: DJGPP's malloc aligns to 8 bytes, a cache line is 32
++  static void *operator new(size_t size)
++  {
++    char *raw = (char *)::operator new(size + 32 + sizeof(void *));
++    char *obj = (char *)(((uintptr_t)raw + sizeof(void *) + 31) & ~(uintptr_t)31);
++    ((void **)obj)[-1] = raw;
++    return obj;
++  }
++  static void operator delete(void *obj)
++  {
++    if (obj)
++      ::operator delete(((void **)obj)[-1]);
++  }
++
+   void SetType(int type);
+   void ChangeType(int type);
+   void BringToFront();
+@@ -122,39 +139,57 @@ public:
+ 
+   // ---------------------------------------
+ 
++  // DOS-PORT (patch 0358): the fields that every pass over the objects of a map
++  // needs come first, together, and in cache lines of 32 bytes. A tick makes some
++  // ten passes. With 162 objects (Sand Zone) each pass used to fetch about five
++  // lines per object again, because they do not all fit the first cache.
++  // Nothing depends on the order: no save, hash or copy works on offsets.
++
++  // line 1, behind the pointer to the virtual functions
+   int type;   // object's type
+   int sprite; // sprite # to use with object
+   int frame;  // frame of sprite to display
+ 
+   int x, y;
+   int xinertia, yinertia;
+-  uint8_t dir;
+-
+-  int hp;       // remaining health
+-  int damaged;  // remaining health
+-  int damage;   // if != 0 does this much damage to player on touch
+-  int state;    // AI state
+-  int substate; // state of current "common/shared" AI routine
+-  int dirparam; // for ANP's that use the dir as an extra parameter: see tsc.cpp: SetCSDir
+-
+-  // if the object has FLAG_SOLID_BRICK set, this is how much damage it does to the
+-  // player if it runs him into a wall or the ceiling/floor.
+-  int smushdamage;
+ 
++  // line 2
++  uint32_t flags;    // NPC flags (from .pxe)
++  uint32_t nxflags;  // NXEngine-specific flags
++  // the dual-layered linked-list. one list is order of creation is the
++  // order AI routines are run in, the other is the z-order and is the
++  // order the objects are drawn in.
++  Object *next, *higher;
+   // for enemies' "shaking" effect when hurt
+   int shaketime;
+-  int display_xoff;
++  // tracks amount of damage dealt quickly, while the objects is still shaking from
++  // previous shots. displaying this damage is postponed until the enemy stops shaking.
++  int DamageWaiting;
++  uint8_t dir;
++  // if true, object has been deleted and should be freed before next tick
++  bool deleted;
++  bool onscreen;  // true if currently onscreen (lags 1 frame behind)
++  bool invisible; // if true the object will NOT be rendered (but still does collision checking)
++// flags which are set if an object is touching a wall, ceiling, or floor
++// they're addressable either by the array or individually.
++#define BLOCKED_MAP 1
++#define BLOCKED_OBJECT 2
++  union {
++    struct
++    {
++      uint8_t blockr, blockl, blocku, blockd;
++    };
++    uint8_t block[4];
++  };
+ 
+-  // rising damage points
+-  FloatText *DamageText;
+-  // DOS-PORT (patch 0356): where the object was at the end of the last tick, for
+-  // a damage number that starts after the object has moved or gone.
+-  struct
+-  {
+-    int x, y, sprite, frame;
+-    uint8_t dir;
+-    bool known;
+-  } number_at;
++  // line 3
++  union {
++    struct
++    {
++      uint8_t lastblockr, lastblockl, lastblocku, lastblockd;
++    };
++    uint8_t lastblock[4];
++  };
+   // patch 0352: the last answers of UpdateBlockStates and what they were for
+   struct
+   {
+@@ -165,10 +200,32 @@ public:
+     uint8_t have; // LEFTMASK etc. of the answers below
+     uint8_t l, r, u, d;
+   } block_memo;
+-  // tracks amount of damage dealt quickly, while the objects is still shaking from
+-  // previous shots. displaying this damage is postponed until the enemy stops shaking.
+-  int DamageWaiting;
+ 
++  // line 4
++  int damage;   // if != 0 does this much damage to player on touch
++  // DOS-PORT (patch 0356): where the object was at the end of the last tick, for
++  // a damage number that starts after the object has moved or gone.
++  struct
++  {
++    int x, y, sprite, frame;
++    uint8_t dir;
++    bool known;
++  } number_at;
++
++  int hp;       // remaining health
++  int damaged;  // remaining health
++  int state;    // AI state
++  int substate; // state of current "common/shared" AI routine
++  int dirparam; // for ANP's that use the dir as an extra parameter: see tsc.cpp: SetCSDir
++
++  // if the object has FLAG_SOLID_BRICK set, this is how much damage it does to the
++  // player if it runs him into a wall or the ceiling/floor.
++  int smushdamage;
++
++  int display_xoff; // see shaketime
++
++  // rising damage points
++  FloatText *DamageText;
+   // for teleportation and other effects
+   bool clip_enable;
+   int clipx1, clipx2;
+@@ -185,40 +242,9 @@ public:
+   int speed;
+   int savedhp;
+ 
+-  uint32_t flags;    // NPC flags (from .pxe)
+-  uint32_t nxflags;  // NXEngine-specific flags
+   uint16_t id1, id2; // object identifiers (from .pxe)
+ 
+-  bool onscreen;  // true if currently onscreen (lags 1 frame behind)
+-  bool invisible; // if true the object will NOT be rendered (but still does collision checking)
+-
+-// flags which are set if an object is touching a wall, ceiling, or floor
+-// they're addressable either by the array or individually.
+-#define BLOCKED_MAP 1
+-#define BLOCKED_OBJECT 2
+-  union {
+-    struct
+-    {
+-      uint8_t blockr, blockl, blocku, blockd;
+-    };
+-    uint8_t block[4];
+-  };
+-  union {
+-    struct
+-    {
+-      uint8_t lastblockr, lastblockl, lastblocku, lastblockd;
+-    };
+-    uint8_t lastblock[4];
+-  };
+-
+-  // if true, object has been deleted and should be freed before next tick
+-  bool deleted;
+-
+-  // the dual-layered linked-list. one list is order of creation is the
+-  // order AI routines are run in, the other is the z-order and is the
+-  // order the objects are drawn in.
+-  Object *prev, *next;
+-  Object *lower, *higher;
++  Object *prev, *lower;
+ 
+   Object *linkedobject;
+   Object *whohit;
+-- 
+2.47.3
+

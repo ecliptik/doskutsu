@@ -1,0 +1,265 @@
+From 8ba9700efce86b28e63aa8f5d2bed2621db1c877 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Wed, 23 Dec 2026 08:15:59 -0800
+Subject: [PATCH 355/358] patch 0355 -- measuring timers read the clock only
+ when they measure
+
+About 20 timing brackets read the clock on opening and dropped the value when
+their measurement was off. The start time is now read only when the bracket is
+wanted. The reads that pace the game, music and fades are not touched, nor the
+frame and tick totals in the log.
+SDL_HINT_DOS_IDLE_TIMERS=1 brings the old reads back.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/Utils/diagnostic_timers.h | 56 +++++++++++++++++++++--------------
+ src/graphics/Renderer.cpp     | 12 ++++++++
+ 2 files changed, 46 insertions(+), 22 deletions(-)
+
+diff --git a/src/Utils/diagnostic_timers.h b/src/Utils/diagnostic_timers.h
+index 8f32d64..aa21650 100644
+--- a/src/Utils/diagnostic_timers.h
++++ b/src/Utils/diagnostic_timers.h
+@@ -65,6 +65,18 @@ static inline std::uint64_t _nxe_diag_dt(std::uint64_t t0)
+   return (now > t0) ? (now - t0) : 0;
+ }
+ 
++// DOS-PORT (patch 0355): the start time of a measuring bracket, read only when
++// that bracket is switched on. The brackets below used to read the clock when
++// they opened and only then looked whether anyone wanted the result. On DOS a
++// read is three port accesses, about 20 to 30 us on a Pentium OverDrive 83, and
++// Sand Zone opened about 25 such brackets per picture.
++// SDL_HINT_DOS_IDLE_TIMERS=1 brings the old reads back.
++bool idle_timers_active();
++static inline std::uint64_t _nxe_diag_t0(bool wanted)
++{
++  return (wanted || idle_timers_active()) ? SDL_GetTicksNS() : 0;
++}
++
+ // RAII helper for the Organya stream callback (called by SDL3 audio
+ // thread when more samples are needed). Place at top of the callback.
+ struct AudioMixerTimer
+@@ -335,7 +347,7 @@ extern int g_eng_residual_calls_block;
+ struct ClearScreenTimer
+ {
+   std::uint64_t t0;
+-  ClearScreenTimer() : t0(SDL_GetTicksNS()) {}
++  ClearScreenTimer() : t0(_nxe_diag_t0(engine_tick_fine_instr_active())) {}
+   ~ClearScreenTimer()
+   {
+     if (!engine_tick_fine_instr_active()) return;
+@@ -351,7 +363,7 @@ struct ClearScreenTimer
+ struct TscInterpTimer
+ {
+   std::uint64_t t0;
+-  TscInterpTimer() : t0(SDL_GetTicksNS()) {}
++  TscInterpTimer() : t0(_nxe_diag_t0(engine_tick_fine_instr_active())) {}
+   ~TscInterpTimer()
+   {
+     if (!engine_tick_fine_instr_active()) return;
+@@ -367,7 +379,7 @@ struct TscInterpTimer
+ struct ModeTickTimer
+ {
+   std::uint64_t t0;
+-  ModeTickTimer() : t0(SDL_GetTicksNS()) {}
++  ModeTickTimer() : t0(_nxe_diag_t0(engine_tick_fine_instr_active())) {}
+   ~ModeTickTimer()
+   {
+     if (!engine_tick_fine_instr_active()) return;
+@@ -390,7 +402,7 @@ struct ModeTickTimer
+ struct ModeTickStateTimer
+ {
+   std::uint64_t t0;
+-  ModeTickStateTimer() : t0(SDL_GetTicksNS()) {}
++  ModeTickStateTimer() : t0(_nxe_diag_t0(engine_tick_fine_instr_active())) {}
+   ~ModeTickStateTimer()
+   {
+     if (!engine_tick_fine_instr_active()) return;
+@@ -406,7 +418,7 @@ struct ModeTickStateTimer
+ struct ModeTickRenderTimer
+ {
+   std::uint64_t t0;
+-  ModeTickRenderTimer() : t0(SDL_GetTicksNS()) {}
++  ModeTickRenderTimer() : t0(_nxe_diag_t0(engine_tick_fine_instr_active())) {}
+   ~ModeTickRenderTimer()
+   {
+     if (!engine_tick_fine_instr_active()) return;
+@@ -422,7 +434,7 @@ struct ModeTickRenderTimer
+ struct DebugOverlayTimer
+ {
+   std::uint64_t t0;
+-  DebugOverlayTimer() : t0(SDL_GetTicksNS()) {}
++  DebugOverlayTimer() : t0(_nxe_diag_t0(engine_tick_fine_instr_active())) {}
+   ~DebugOverlayTimer()
+   {
+     if (!engine_tick_fine_instr_active()) return;
+@@ -557,7 +569,7 @@ extern std::uint64_t g_mt_post_dt_this_tick;
+ struct ModeSimTimer
+ {
+   std::uint64_t t0;
+-  ModeSimTimer() : t0(SDL_GetTicksNS()) {}
++  ModeSimTimer() : t0(_nxe_diag_t0(mode_tick_instr_active())) {}
+   ~ModeSimTimer()
+   {
+     if (!mode_tick_instr_active()) return;
+@@ -571,7 +583,7 @@ struct ModeSimTimer
+ struct ModeDrawSceneTimer
+ {
+   std::uint64_t t0;
+-  ModeDrawSceneTimer() : t0(SDL_GetTicksNS()) {}
++  ModeDrawSceneTimer() : t0(_nxe_diag_t0(mode_tick_instr_active() || mds_decomp_active())) {}
+   ~ModeDrawSceneTimer()
+   {
+     // patch 0147 (wave-52): widened gate -- the per-tick dt value is
+@@ -589,7 +601,7 @@ struct ModeDrawSceneTimer
+ struct ModeDrawHudTimer
+ {
+   std::uint64_t t0;
+-  ModeDrawHudTimer() : t0(SDL_GetTicksNS()) {}
++  ModeDrawHudTimer() : t0(_nxe_diag_t0(mode_tick_instr_active())) {}
+   ~ModeDrawHudTimer()
+   {
+     if (!mode_tick_instr_active()) return;
+@@ -603,7 +615,7 @@ struct ModeDrawHudTimer
+ struct ModePostTimer
+ {
+   std::uint64_t t0;
+-  ModePostTimer() : t0(SDL_GetTicksNS()) {}
++  ModePostTimer() : t0(_nxe_diag_t0(mode_tick_instr_active())) {}
+   ~ModePostTimer()
+   {
+     if (!mode_tick_instr_active()) return;
+@@ -718,7 +730,7 @@ extern std::uint64_t g_mds_carets_water_floats_dt_this_tick;
+ struct MdsClearTimer
+ {
+   std::uint64_t t0;
+-  MdsClearTimer() : t0(SDL_GetTicksNS()) {}
++  MdsClearTimer() : t0(_nxe_diag_t0(mode_draw_scene_instr_active() || mds_decomp_active())) {}
+   ~MdsClearTimer()
+   {
+     // patch 0147 (wave-52): widened gate (see ModeDrawSceneTimer).
+@@ -734,7 +746,7 @@ struct MdsClearTimer
+ struct MdsTilemapBgTimer
+ {
+   std::uint64_t t0;
+-  MdsTilemapBgTimer() : t0(SDL_GetTicksNS()) {}
++  MdsTilemapBgTimer() : t0(_nxe_diag_t0(mode_draw_scene_instr_active() || mds_decomp_active())) {}
+   ~MdsTilemapBgTimer()
+   {
+     // patch 0147 (wave-52): widened gate (see ModeDrawSceneTimer).
+@@ -750,7 +762,7 @@ struct MdsTilemapBgTimer
+ struct MdsObjectLoopTimer
+ {
+   std::uint64_t t0;
+-  MdsObjectLoopTimer() : t0(SDL_GetTicksNS()) {}
++  MdsObjectLoopTimer() : t0(_nxe_diag_t0(mode_draw_scene_instr_active() || mds_decomp_active())) {}
+   ~MdsObjectLoopTimer()
+   {
+     // patch 0147 (wave-52): widened gate (see ModeDrawSceneTimer).
+@@ -766,7 +778,7 @@ struct MdsObjectLoopTimer
+ struct MdsPlayerTimer
+ {
+   std::uint64_t t0;
+-  MdsPlayerTimer() : t0(SDL_GetTicksNS()) {}
++  MdsPlayerTimer() : t0(_nxe_diag_t0(mode_draw_scene_instr_active() || mds_decomp_active())) {}
+   ~MdsPlayerTimer()
+   {
+     // patch 0147 (wave-52): widened gate (see ModeDrawSceneTimer).
+@@ -782,7 +794,7 @@ struct MdsPlayerTimer
+ struct MdsTilemapFgTimer
+ {
+   std::uint64_t t0;
+-  MdsTilemapFgTimer() : t0(SDL_GetTicksNS()) {}
++  MdsTilemapFgTimer() : t0(_nxe_diag_t0(mode_draw_scene_instr_active() || mds_decomp_active())) {}
+   ~MdsTilemapFgTimer()
+   {
+     // patch 0147 (wave-52): widened gate (see ModeDrawSceneTimer).
+@@ -798,7 +810,7 @@ struct MdsTilemapFgTimer
+ struct MdsCaretsWaterFloatsTimer
+ {
+   std::uint64_t t0;
+-  MdsCaretsWaterFloatsTimer() : t0(SDL_GetTicksNS()) {}
++  MdsCaretsWaterFloatsTimer() : t0(_nxe_diag_t0(mode_draw_scene_instr_active() || mds_decomp_active())) {}
+   ~MdsCaretsWaterFloatsTimer()
+   {
+     // patch 0147 (wave-52): widened gate (see ModeDrawSceneTimer).
+@@ -914,7 +926,7 @@ extern std::uint64_t g_mdt_bg_tintscreen_dt_this_tick;
+ struct MdtBgBackdropTimer
+ {
+   std::uint64_t t0;
+-  MdtBgBackdropTimer() : t0(SDL_GetTicksNS()) {}
++  MdtBgBackdropTimer() : t0(_nxe_diag_t0(mds_bg_instr_active() || mds_decomp_active())) {}
+   ~MdtBgBackdropTimer()
+   {
+     // patch 0147 (wave-52): widened gate (see ModeDrawSceneTimer).
+@@ -930,7 +942,7 @@ struct MdtBgBackdropTimer
+ struct MdtBgTilelayerTimer
+ {
+   std::uint64_t t0;
+-  MdtBgTilelayerTimer() : t0(SDL_GetTicksNS()) {}
++  MdtBgTilelayerTimer() : t0(_nxe_diag_t0(mds_bg_instr_active() || mds_decomp_active())) {}
+   ~MdtBgTilelayerTimer()
+   {
+     // patch 0147 (wave-52): widened gate (see ModeDrawSceneTimer).
+@@ -946,7 +958,7 @@ struct MdtBgTilelayerTimer
+ struct MdtBgTintscreenTimer
+ {
+   std::uint64_t t0;
+-  MdtBgTintscreenTimer() : t0(SDL_GetTicksNS()) {}
++  MdtBgTintscreenTimer() : t0(_nxe_diag_t0(mds_bg_instr_active() || mds_decomp_active())) {}
+   ~MdtBgTintscreenTimer()
+   {
+     // patch 0147 (wave-52): widened gate (see ModeDrawSceneTimer).
+@@ -1461,7 +1473,7 @@ bool p12_audio_instr_active();
+ struct P12MidiTickTimer
+ {
+   std::uint64_t t0;
+-  P12MidiTickTimer() : t0(SDL_GetTicksNS()) {}
++  P12MidiTickTimer() : t0(_nxe_diag_t0(p12_audio_instr_active())) {}
+   ~P12MidiTickTimer()
+   {
+     if (!p12_audio_instr_active()) return;
+@@ -1473,7 +1485,7 @@ struct P12MidiTickTimer
+ struct P12PixtonePlayTimer
+ {
+   std::uint64_t t0;
+-  P12PixtonePlayTimer() : t0(SDL_GetTicksNS()) {}
++  P12PixtonePlayTimer() : t0(_nxe_diag_t0(p12_audio_instr_active())) {}
+   ~P12PixtonePlayTimer()
+   {
+     if (!p12_audio_instr_active()) return;
+@@ -1485,7 +1497,7 @@ struct P12PixtonePlayTimer
+ struct P12PixtoneStopTimer
+ {
+   std::uint64_t t0;
+-  P12PixtoneStopTimer() : t0(SDL_GetTicksNS()) {}
++  P12PixtoneStopTimer() : t0(_nxe_diag_t0(p12_audio_instr_active())) {}
+   ~P12PixtoneStopTimer()
+   {
+     if (!p12_audio_instr_active()) return;
+diff --git a/src/graphics/Renderer.cpp b/src/graphics/Renderer.cpp
+index c03e145..1b3b945 100644
+--- a/src/graphics/Renderer.cpp
++++ b/src/graphics/Renderer.cpp
+@@ -10539,6 +10539,18 @@ bool bg_subregion_active() { return ::NXE::Graphics::_abl_bg_subregion(); }
+ // Same file-scope-after-both-namespace-closes definition pattern.
+ namespace NXE { namespace Diag {
+ bool p12_audio_instr_active() { return ::NXE::Graphics::_abl_p12_audio_instr(); }
++// DOS-PORT (patch 0355): SDL_HINT_DOS_IDLE_TIMERS=1 lets the measuring brackets
++// read the clock on every frame again, wanted or not.
++bool idle_timers_active()
++{
++  static const bool v = []() {
++    const bool on = ::NXE::Graphics::_strict_truthy_env("SDL_HINT_DOS_IDLE_TIMERS");
++    LOG_INFO("idle timers: {} (SDL_HINT_DOS_IDLE_TIMERS=1 reads the clock for measurements nobody asked for)",
++             on ? "ENABLED" : "DISABLED (default)");
++    return on;
++  }();
++  return v;
++}
+ }}
+ 
+ // DOS-PORT (patch 0132, Phase 11 wave-35 mds_tilemap_bg drawTileFast
+-- 
+2.47.3
+

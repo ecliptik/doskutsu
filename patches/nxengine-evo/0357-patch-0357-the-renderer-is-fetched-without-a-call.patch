@@ -1,0 +1,93 @@
+From fbc0abfe99952eb1cdc51fd12a711186c828616f Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Wed, 23 Dec 2026 08:16:58 -0800
+Subject: [PATCH 357/358] patch 0357 -- the renderer is fetched without a call
+
+Renderer::getInstance() is used at about 690 places in the drawing and game code
+and was a call for a single load. It is now inline. main() creates the renderer
+before anything else, so the inline version needs no test for a missing one,
+which keeps the program from growing. -DDOS_PORT_RENDERER_CALL=1 builds the
+call again.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/Singleton.h           |  1 +
+ src/graphics/Renderer.cpp |  8 ++++++++
+ src/graphics/Renderer.h   | 11 +++++++++++
+ src/main.cpp              |  2 ++
+ 4 files changed, 22 insertions(+)
+
+diff --git a/src/Singleton.h b/src/Singleton.h
+index 8f7be54..0bc72e3 100644
+--- a/src/Singleton.h
++++ b/src/Singleton.h
+@@ -9,6 +9,7 @@ private:
+   // Classes using the Singleton<T> pattern should declare a getInstance()
+   // method and call Singleton::get() from within that.
+   friend Type *Type::getInstance();
++  friend Type; // patch 0357: Renderer reads and sets _instance itself
+ 
+   static Type *get()
+   {
+diff --git a/src/graphics/Renderer.cpp b/src/graphics/Renderer.cpp
+index 1b3b945..faa3115 100644
+--- a/src/graphics/Renderer.cpp
++++ b/src/graphics/Renderer.cpp
+@@ -4278,10 +4278,18 @@ Renderer::~Renderer()
+   }
+ }
+ 
++#if DOS_PORT_RENDERER_CALL
+ Renderer *Renderer::getInstance()
+ {
+   return Singleton<Renderer>::get();
+ }
++#else
++void Renderer::createInstance()
++{
++  if (!Singleton<Renderer>::_instance)
++    Singleton<Renderer>::_instance = new Renderer();
++}
++#endif
+ 
+ bool Renderer::init(int resolution)
+ {
+diff --git a/src/graphics/Renderer.h b/src/graphics/Renderer.h
+index a5d0935..a8ef4df 100644
+--- a/src/graphics/Renderer.h
++++ b/src/graphics/Renderer.h
+@@ -52,7 +52,18 @@ typedef struct
+ class Renderer
+ {
+   public:
++    // DOS-PORT (patch 0357): inline, a single load. The drawing and game code
++    // asks for the renderer at some 690 places, up to several times per object
++    // and tile, and each time was a call. main() creates it first thing, so
++    // there is no test for a missing one here: with the test the program grew
++    // by 34 KB. Build with -DDOS_PORT_RENDERER_CALL=1 for the call.
++#if DOS_PORT_RENDERER_CALL
+     static Renderer *getInstance();
++    static void createInstance() { getInstance(); }
++#else
++    static Renderer *getInstance() { return Singleton<Renderer>::_instance; }
++    static void createInstance();
++#endif
+ 
+     int screenWidth = 320;
+     int screenHeight = 240;
+diff --git a/src/main.cpp b/src/main.cpp
+index ed22256..53ce44b 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -2405,6 +2405,8 @@ static int _oc_progress_beat_cb(uint32_t cur_beat, uint32_t total_beats)
+ 
+ int main(int argc, char *argv[])
+ {
++  Renderer::createInstance(); // patch 0357: before anything asks for it
++
+   // Patch 0138 (wave 43 RUNMANIFEST): capture boot wall-clock at the very
+   // first moment of main() so the shutdown-time `duration_s` field is
+   // an accurate "process lifetime" measurement (not "engine-init-to-
+-- 
+2.47.3
+

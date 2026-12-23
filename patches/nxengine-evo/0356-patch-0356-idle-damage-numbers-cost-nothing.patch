@@ -1,0 +1,314 @@
+From 032f04da0c711dae4dcc4aa4591c24a17bad7b99 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Wed, 23 Dec 2026 08:16:50 -0800
+Subject: [PATCH 356/358] patch 0356 -- idle damage numbers cost nothing
+
+Every object on the map owns a damage number. Its place was worked out every
+tick and the list walked twice, although nearly all of them are idle. Numbers in
+use still follow their object. For the others the tick notes only where the
+object is, which is where the number of an enemy killed in one hit has to start.
+The lists are walked only while a number is showing or waits to be deleted.
+Strict-"0" killswitch: SDL_HINT_DOS_IDLE_NUMBERS=0.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/ObjManager.cpp |   2 +
+ src/floattext.cpp  | 100 +++++++++++++++++++++++++++++++++++++++++++--
+ src/floattext.h    |  16 ++++++++
+ src/game.cpp       |   9 ++--
+ src/object.cpp     |   2 +-
+ src/object.h       |   8 ++++
+ 6 files changed, 129 insertions(+), 8 deletions(-)
+
+diff --git a/src/ObjManager.cpp b/src/ObjManager.cpp
+index ed7958c..2781f78 100644
+--- a/src/ObjManager.cpp
++++ b/src/ObjManager.cpp
+@@ -46,6 +46,8 @@ Object *CreateObject(int x, int y, int type, int xinertia, int yinertia, int dir
+   o->SetType(type);
+   o->flags      = objprop[type].defaultflags;
+   o->DamageText = new FloatText(SPR_REDNUMBERS);
++  if (type != OBJ_PLAYER)
++    o->DamageText->owner = o; // patch 0356
+ 
+   o->x            = x - (Renderer::getInstance()->sprites.sprites[o->sprite].spawn_point.x * CSFI);
+   o->y            = y - (Renderer::getInstance()->sprites.sprites[o->sprite].spawn_point.y * CSFI);
+diff --git a/src/floattext.cpp b/src/floattext.cpp
+index 638a3bd..e18198b 100644
+--- a/src/floattext.cpp
++++ b/src/floattext.cpp
+@@ -1,14 +1,58 @@
+ 
+ #include "floattext.h"
+ 
++#include "Utils/Logger.h"
++#include <cstdlib>
++
+ #include "graphics/Renderer.h"
+ #include "nx.h"
++#include "ObjManager.h"
+ #include "object.h"
++#include "player.h"
+ using namespace NXE::Graphics;
+ #include "map.h"
+ 
+ FloatText *FloatText::first = NULL;
+ FloatText *FloatText::last  = NULL;
++int FloatText::num_busy     = 0;
++
++// DOS-PORT (patch 0356): every object on the map owns a number, and nearly all of
++// them are idle. Sand Zone has 162. Working out where each one is, every tick,
++// and walking the list twice took 1.0 ms of a 24.3 ms picture on a Pentium
++// OverDrive 83 (stack profile, 2026-12-23). Idle numbers are now left alone. The
++// tick only notes where each object ended up (Object::number_at), because the
++// number of an enemy killed in one hit starts where that enemy was at the end of
++// the tick before.
++// Strict-"0" killswitch: SDL_HINT_DOS_IDLE_NUMBERS=0.
++bool idle_numbers_skipped()
++{
++  static const bool v = []() {
++    const char *e = std::getenv("SDL_HINT_DOS_IDLE_NUMBERS");
++    const bool on = !(e && e[0] == '0' && e[1] == 0);
++    LOG_INFO("idle damage numbers skipped: {} (SDL_HINT_DOS_IDLE_NUMBERS=0 turns this off)",
++             on ? "ENABLED (default)" : "DISABLED");
++    return on;
++  }();
++  return v;
++}
++
++// keeps num_busy right; call after any change of state or ObjectDestroyed
++void FloatText::Count()
++{
++  const bool busy = this->state != FT_IDLE || this->ObjectDestroyed;
++  if (busy != this->counted)
++  {
++    this->counted = busy;
++    num_busy += busy ? 1 : -1;
++  }
++}
++
++void FloatText::MarkOwnerGone()
++{
++  this->owner           = NULL;
++  this->ObjectDestroyed = true;
++  Count();
++}
+ 
+ /*
+ void c------------------------------() {}
+@@ -27,12 +71,16 @@ FloatText::FloatText(int sprite)
+   first        = this;
+   this->sprite = sprite;
+ 
+-  Reset();
++  owner           = NULL;
++  counted         = false;
+   ObjectDestroyed = false;
++  Reset();
+ }
+ 
+ FloatText::~FloatText()
+ {
++  if (counted)
++    num_busy--;
+   if (this->next)
+     this->next->prev = this->prev;
+   if (this->prev)
+@@ -48,6 +96,7 @@ void FloatText::Reset()
+ {
+   this->state       = FT_IDLE;
+   this->shownAmount = 0;
++  Count();
+ }
+ 
+ /*
+@@ -69,6 +118,13 @@ void FloatText::AddQty(int amt)
+     this->shownAmount = amt;
+     this->yoff        = FT_Y_START;
+     this->timer       = 0;
++    Count();
++    // idle until now, so its place was not kept up to date
++    if (this->owner && this->owner->number_at.known)
++    {
++      const auto &n = this->owner->number_at;
++      UpdatePos(n.x, n.y, n.sprite, n.frame, n.dir);
++    }
+   }
+   else
+   {
+@@ -92,17 +148,46 @@ void FloatText::AddQty(int amt)
+ 
+ // updates the position of a floattext in respect to it's object
+ void FloatText::UpdatePos(Object *assoc_object)
++{
++  UpdatePos(assoc_object->x, assoc_object->y, assoc_object->sprite, assoc_object->frame, assoc_object->dir);
++}
++
++void FloatText::UpdatePos(int obj_x, int obj_y, int obj_sprite, int obj_frame, int obj_dir)
+ {
+   // get the center pixel of the object we're associated with
+-  this->objX = (assoc_object->x / CSFI) + (Renderer::getInstance()->sprites.sprites[assoc_object->sprite].w / 2);
+-  this->objY = (assoc_object->y / CSFI) + (Renderer::getInstance()->sprites.sprites[assoc_object->sprite].h / 2);
++  SIFSprite *spr = &Renderer::getInstance()->sprites.sprites[obj_sprite];
++  this->objX = (obj_x / CSFI) + (spr->w / 2);
++  this->objY = (obj_y / CSFI) + (spr->h / 2);
+ 
+   // adjust for possible draw point
+-  SIFDir *dir = &Renderer::getInstance()->sprites.sprites[assoc_object->sprite].frame[assoc_object->frame].dir[assoc_object->dir];
++  SIFDir *dir = &spr->frame[obj_frame].dir[obj_dir];
+   this->objX -= dir->drawpoint.x;
+   this->objY -= dir->drawpoint.y;
+ }
+ 
++// DOS-PORT (patch 0356): end of a tick. Numbers in use follow their object; for
++// all others only the object's place is noted.
++void FloatText::FollowOwners()
++{
++  for (Object *o = lowestobject; o != NULL; o = o->higher)
++  {
++    if (o == player)
++      continue;
++    auto &n  = o->number_at;
++    n.x      = o->x;
++    n.y      = o->y;
++    n.sprite = o->sprite;
++    n.frame  = o->frame;
++    n.dir    = o->dir;
++    n.known  = true;
++  }
++  if (!num_busy)
++    return;
++  for (FloatText *ft = first; ft; ft = ft->next)
++    if (ft->owner && ft->state != FT_IDLE)
++      ft->UpdatePos(ft->owner);
++}
++
+ // moves and draws the given float text if need be
+ void FloatText::Draw()
+ {
+@@ -181,6 +266,7 @@ void FloatText::Update()
+         ft->state       = FT_IDLE;
+         ft->shownAmount = 0;
+         ft->timer       = 0;
++        ft->Count();
+         return;
+       }
+     }
+@@ -199,6 +285,9 @@ void c------------------------------() {}
+ 
+ void FloatText::DrawAll(void)
+ {
++  if (!num_busy && idle_numbers_skipped())
++    return;
++
+   FloatText *ft = first;
+   FloatText *nextft;
+   int count = 0;
+@@ -224,6 +313,9 @@ void FloatText::DrawAll(void)
+ 
+ void FloatText::UpdateAll(void)
+ {
++  if (!num_busy && idle_numbers_skipped())
++    return;
++
+   FloatText *ft = first;
+   FloatText *nextft;
+   int count = 0;
+diff --git a/src/floattext.h b/src/floattext.h
+index 8a05c1d..5e48061 100644
+--- a/src/floattext.h
++++ b/src/floattext.h
+@@ -23,15 +23,22 @@ public:
+ 
+   void AddQty(int amt);
+   bool IsScrollingAway();
++  bool InUse() const { return state != FT_IDLE; }
++  void MarkOwnerGone();
+ 
+   void UpdatePos(Object *assoc_object);
++  void UpdatePos(int obj_x, int obj_y, int obj_sprite, int obj_frame, int obj_dir);
+ 
+   static void DrawAll();
+   static void UpdateAll();
+   static void DeleteAll();
+   static void ResetAll(void);
++  static void FollowOwners(); // patch 0356
+ 
+   bool ObjectDestroyed;
++  // DOS-PORT (patch 0356): the object this number belongs to while it is on the
++  // map. NULL for the player's own numbers, for shots and once it is gone.
++  Object *owner;
+ 
+ private:
+   void Draw();
+@@ -48,6 +55,15 @@ private:
+ 
+   FloatText *next, *prev;
+   static FloatText *first, *last;
++
++  // DOS-PORT (patch 0356): numbers that are showing or wait to be deleted. The
++  // lists only need walking while there are any.
++  bool counted;
++  static int num_busy;
++  void Count();
+ };
+ 
++// patch 0356
++bool idle_numbers_skipped();
++
+ #endif
+diff --git a/src/game.cpp b/src/game.cpp
+index 428ece1..468bd77 100644
+--- a/src/game.cpp
++++ b/src/game.cpp
+@@ -761,9 +761,12 @@ void Game::tick_state(void)
+   {
+     // A number stays where its enemy was last seen once that enemy is gone.
+     // Taken from the last drawn frame, that place depended on the frame rate.
+-    for (Object *o = lowestobject; o != NULL; o = o->higher)
+-      if (o != player)
+-        o->DamageText->UpdatePos(o);
++    if (idle_numbers_skipped()) // patch 0356
++      FloatText::FollowOwners();
++    else
++      for (Object *o = lowestobject; o != NULL; o = o->higher)
++        if (o != player)
++          o->DamageText->UpdatePos(o);
+     if (!player->hide && !player->disabled)
+     {
+       player->DamageText->UpdatePos(player);
+diff --git a/src/object.cpp b/src/object.cpp
+index c0545cb..6a1bc3f 100644
+--- a/src/object.cpp
++++ b/src/object.cpp
+@@ -169,7 +169,7 @@ void Object::Destroy()
+   // make sure no pointers are pointing at us
+   DisconnectGamePointers();
+   // delete associated floaty text as soon as it's animation is done
+-  DamageText->ObjectDestroyed = true;
++  DamageText->MarkOwnerGone();
+ 
+   // if any objects are linked to this obj then unlink them
+   Object *link;
+diff --git a/src/object.h b/src/object.h
+index 14bd91e..5504f67 100644
+--- a/src/object.h
++++ b/src/object.h
+@@ -147,6 +147,14 @@ public:
+ 
+   // rising damage points
+   FloatText *DamageText;
++  // DOS-PORT (patch 0356): where the object was at the end of the last tick, for
++  // a damage number that starts after the object has moved or gone.
++  struct
++  {
++    int x, y, sprite, frame;
++    uint8_t dir;
++    bool known;
++  } number_at;
+   // patch 0352: the last answers of UpdateBlockStates and what they were for
+   struct
+   {
+-- 
+2.47.3
+
