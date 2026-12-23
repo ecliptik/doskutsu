@@ -1,0 +1,94 @@
+From 719d3597218fa96ab85eafb495b62617a17642d9 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Tue, 22 Dec 2026 22:48:07 -0800
+Subject: [PATCH] patch 0354 -- no picture without a new tick
+
+A machine that draws faster than 50 pictures a second showed some ticks twice,
+and the extra picture made the next tick late. With the cap on, the game waits
+for the next tick instead, keeps the audio served meanwhile, and starts the tick
+on its own 20 ms grid. Gameplay only; slower machines never wait.
+Default off; SDL_HINT_DOS_FRAME_CAP=1 enables.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/main.cpp | 57 ++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 57 insertions(+)
+
+diff --git a/src/main.cpp b/src/main.cpp
+index e9889f0..ed22256 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -922,6 +922,60 @@ static bool mode_key_handover_active()
+   return on == 1;
+ }
+ 
++// DOS-PORT (patch 0354): no picture without a new tick.
++//
++// run_tick_fixed() draws once per call, whether or not a tick was due. A
++// machine that draws faster than 50 pictures a second then shows some ticks
++// twice, and because the extra picture takes as long as a new one, the next
++// tick comes late: pictures move on after 13 ms one time and 26 ms the next.
++//
++// With the cap on, a call that would find no tick due waits for it instead of
++// drawing the same tick again. The deadline is the accumulator's own, so ticks
++// stay on their 20 ms grid and a late frame shortens the next wait. Machines
++// that need longer than a tick for a picture never wait here.
++//
++// The wait does the per-frame audio work of the picture it replaces: one pump,
++// then runFade() (the music clock where no interrupt drives it) and a yield to
++// the mixer about every 500 us. The last 2 ms only read the clock, so that a
++// mixer run started just before the deadline cannot push the tick back.
++//
++// Only gameplay (GM_NORMAL, not paused, no fast-forward): the other modes are
++// paced by gameloop(). Default OFF; strict "1" on SDL_HINT_DOS_FRAME_CAP.
++static bool frame_cap_active()
++{
++  static int on = -1;
++  if (on < 0)
++  {
++    const char *e = std::getenv("SDL_HINT_DOS_FRAME_CAP");
++    on            = (e && e[0] == '1' && e[1] == '\0') ? 1 : 0;
++    LOG_INFO("no picture without a new tick: {}", on ? "ENABLED (opt-in)" : "DISABLED (default)");
++  }
++  return on == 1;
++}
++
++static void frame_cap_wait(Uint64 tick_ns)
++{
++  if (!ft_inited || game.paused || flipacceltime || game.ffwdtime || accum_ns >= tick_ns)
++    return;
++
++  const Uint64 due = last_ns + (tick_ns - accum_ns);
++  Uint64 now       = SDL_GetTicksNS();
++  if (now >= due)
++    return;
++
++  TICKPUMP();
++  Uint64 next = now;
++  while ((now = SDL_GetTicksNS()) < due)
++  {
++    if (now >= next && due - now > (Uint64)2000000)
++    {
++      SoundManager::getInstance()->runFade();
++      SDL_Delay(0);
++      next = SDL_GetTicksNS() + 500000;
++    }
++  }
++}
++
+ static void run_tick_fixed(void)
+ {
+   static int frameskip      = 0;
+@@ -949,6 +1003,9 @@ static void run_tick_fixed(void)
+   const Uint64 TICK_NS     = (Uint64)1000000000 / GAME_FPS;
+   const int    MAX_CATCHUP = 5;  // spiral-of-death clamp
+ 
++  if (frame_cap_active()) // patch 0354
++    frame_cap_wait(TICK_NS);
++
+   const Uint64 now_ns = SDL_GetTicksNS();
+   if (!ft_inited)
+   {
+-- 
+2.47.3
+
