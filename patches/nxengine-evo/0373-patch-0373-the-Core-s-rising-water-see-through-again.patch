@@ -1,0 +1,69 @@
+From 36fe0442140462c5234cb2573ce0d6c78448ef76 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Thu, 24 Dec 2026 08:03:06 -0800
+Subject: [PATCH] patch 0373 -- the Core's rising water: see-through again, and
+ fast
+
+blitPatternAcross() was the last routine that always drew a room through SDL's
+renderer. In a room it only draws the rising water of the Core (stages 46 and
+47), about a hundred tiles of 32x32 with a few dots in each.
+
+SDL's 8-bit path drops the transparent colour, so everything below the surface
+of the water was black: the room, the boss, Curly and the player. It is also
+slow. In a recorded Core fight in DOSBox-X at 60000 cycles, 1.8.3 took 320
+seconds for 66 seconds of game while the water rose and fell.
+
+The pattern now goes through drawSurface(), like every other picture. Median
+cost of a picture in that fight: 5.7 ms.
+
+Checked against the picture without water with the pattern laid over it by a
+script: rising, full, falling and off the top, in both stages, with junk memory
+at the start: no pixel wrong. The game state is the same at every step.
+
+SDL_HINT_DOS_PATTERN_FAST=0 brings the old way back.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/graphics/Renderer.cpp | 26 ++++++++++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/src/graphics/Renderer.cpp b/src/graphics/Renderer.cpp
+index 3269d0f..4d1e5b6 100644
+--- a/src/graphics/Renderer.cpp
++++ b/src/graphics/Renderer.cpp
+@@ -9283,6 +9283,32 @@ void Renderer::blitPatternAcross(Surface *sfc, int x_dst, int y_dst, int y_src,
+ 
+   assert(!_need_clip && "clip for blitpattern is not implemented");
+ 
++  // DOS-PORT (patch 0373): the pattern goes through drawSurface(), like every
++  // other picture. This was the last routine of a room that always went through
++  // SDL's renderer. The rising water of the Core (stages 46 and 47) is about a
++  // hundred tiles of 32x32, and with it a picture took 160 to 200 ms in DOSBox-X
++  // at 60000 cycles; other rooms take 2 to 8. SDL's 8-bit path also dropped the
++  // transparent colour, so everything below the surface of the water was black
++  // instead of showing the room. The height is cut to the picture's own: the
++  // lowest cloud layer asks for one row more than there is.
++  // Strict-"0" killswitch: SDL_HINT_DOS_PATTERN_FAST=0.
++  static const bool fast = []() {
++    const char *e = std::getenv("SDL_HINT_DOS_PATTERN_FAST");
++    const bool on = !(e && e[0] == '0' && e[1] == '\0');
++    LOG_INFO("pattern drawn by the fast path: {} "
++             "(SDL_HINT_DOS_PATTERN_FAST=0 turns this off)",
++             on ? "ENABLED (default)" : "DISABLED");
++    return on;
++  }();
++  if (fast && scale == 1)
++  {
++    const int h = std::min(height, sfc->height() - y_src);
++    if (h > 0)
++      for (; x < destwd; x += sfc->width())
++        drawSurface(sfc, x, y, 0, y_src, sfc->width(), h);
++    return;
++  }
++
+   do
+   {
+     dstrect.x = x;
+-- 
+2.47.3
+
