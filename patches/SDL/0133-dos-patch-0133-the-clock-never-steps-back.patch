@@ -1,0 +1,98 @@
+From eea1a6b608dc894f468461927de964d0626d542f Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Thu, 24 Dec 2026 11:53:24 -0800
+Subject: [PATCH] dos: patch 0133 -- the clock never steps back
+
+Why DOS needs this: DJGPP's uclock() joins the BIOS tick count and the
+count of the timer chip. If the chip has wrapped and the BIOS tick isn't
+counted yet, the result is one tick (55 ms) too low. SDL's callers subtract
+unsigned values, so a step back of 40 ms reads as centuries.
+
+Seen in DOSBox-X with Organya music: the sound driver's one-second timeout
+(SDL/0063) fired although the interrupt ran at 43 Hz. At each of eight such
+lines the later clock value was 36 to 52 ms smaller than the earlier one.
+The driver then writes a block into a full ring, over the 23 ms that are due
+next. The engine's fixed time step starts over at such a step, and a wait
+ends too early. Patch 0130 reads the clock more often and meets it more
+often; it happens without 0130 too.
+
+Now a value below the last one is held at the last one. If the source itself
+has moved by more than two ticks, the clock goes on from the last value with
+an offset.
+
+SDL_HINT_DOS_CLOCK_BACK=1 (environment) brings the steps back.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/timer/dos/SDL_systimer.c | 48 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 47 insertions(+), 1 deletion(-)
+
+diff --git a/src/timer/dos/SDL_systimer.c b/src/timer/dos/SDL_systimer.c
+index 8364d3a37..7d253a8c3 100644
+--- a/src/timer/dos/SDL_systimer.c
++++ b/src/timer/dos/SDL_systimer.c
+@@ -45,7 +45,7 @@
+    both cases this falls through to the unchanged uclock() path. Both sources
+    share the ~1.193 MHz PIT frequency, so UCLOCKS_PER_SEC stays the perf
+    frequency and SDL_SYS_DelayNS's math is unaffected. */
+-static Uint64 dos_perf_now(void)
++static Uint64 dos_perf_raw(void)
+ {
+     if (SDL_DOSOplTimerTimebaseActive()) {
+         return SDL_DOSOplTimerPumpPerfCounter();
+@@ -53,6 +53,52 @@ static Uint64 dos_perf_now(void)
+     return (Uint64)uclock();
+ }
+ 
++/* DOS-PORT patch SDL/0133: the clock never steps back.
++
++   uclock() joins the BIOS tick count and the PIT's count. If the PIT has
++   wrapped and the BIOS tick isn't counted yet, the result is one tick (55 ms)
++   too low. A caller that subtracts an older value then gets a huge unsigned
++   number: a wait ends at once, a timeout fires.
++
++   A value below the last one is held at the last one. If it is more than two
++   ticks below, the source itself has moved: go on from the last value with an
++   offset, so the clock doesn't stand still until the source catches up.
++
++   dos_perf_busy: threads here take turns, so only an interrupt can get in
++   between. It gets the unfiltered value then and changes nothing.
++
++   SDL_HINT_DOS_CLOCK_BACK=1 (environment) brings the steps back. */
++#define DOS_PERF_MAX_HOLD ((Uint64)2 * 65536)
++
++static Uint64 dos_perf_now(void)
++{
++    static volatile int dos_perf_busy = 0;
++    static int may_step_back = -1;
++    static Uint64 last = 0;
++    static Uint64 offset = 0;
++    Uint64 now;
++
++    if (dos_perf_busy) {
++        return dos_perf_raw() + offset;
++    }
++    dos_perf_busy = 1;
++    if (may_step_back < 0) {
++        const char *e = SDL_getenv("SDL_HINT_DOS_CLOCK_BACK");
++        may_step_back = (e && e[0] == '1' && e[1] == '\0') ? 1 : 0;
++    }
++    now = dos_perf_raw() + offset;
++    if (now >= last || may_step_back) {
++        last = now;
++    } else {
++        if (last - now > DOS_PERF_MAX_HOLD) {
++            offset += last - now;
++        }
++        now = last;
++    }
++    dos_perf_busy = 0;
++    return now;
++}
++
+ Uint64 SDL_GetPerformanceCounter(void)
+ {
+     return dos_perf_now();
+-- 
+2.47.3
+
