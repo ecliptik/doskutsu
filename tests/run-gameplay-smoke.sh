@@ -962,6 +962,16 @@ for i in "${!BANNER_REGEX[@]}"; do
   esac
 done
 
+# Sound: the card's interrupt has to have run. A stop, or a card that was never
+# there, shows only in SDL's log (check-sound-log.sh has the story).
+SOUND_RC=0
+SOUND_OUT="$("$REPO_ROOT/tests/check-sound-log.sh" "$SDLDBG_LOG" 2>&1)" || SOUND_RC=$?
+log "$SOUND_OUT"
+if [[ "$SOUND_RC" == 1 ]]; then
+  log "  FAIL [sound card interrupt]"
+  GATE_FAIL=1
+fi
+
 # Contention-robust single retry (task #10). A REQUIRED default-on boot banner that
 # is absent here is far more often a DISTURBED CAPTURE than a real regression: these
 # banners (e.g. patch 0224's menu-slide forced eval at main.cpp boot) emit
