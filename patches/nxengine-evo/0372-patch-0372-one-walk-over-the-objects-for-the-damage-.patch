@@ -1,0 +1,191 @@
+From fc577980e9202beb534dae44389237099ba081b4 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Thu, 24 Dec 2026 08:45:09 -0800
+Subject: [PATCH] patch 0372 -- one walk over the objects for the damage
+ numbers
+
+The hit shake (0335) and the note of where each object is (0356) each went over
+every object of the room at the end of a tick. On a Pentium OverDrive 83 the note
+alone took 0.14 ms of a picture in Sand Zone, 0.33 ms in the slow ones: it read
+two cache lines of each of the 162 objects and wrote to a third.
+
+Now one walk does both, and only an object that can show a number or still has a
+hit to show is noted (79 of 162 in Sand Zone).
+
+Checked in DOSBox-X with junk memory: six replays and the tour of 95 rooms, and
+four replays and the tour again with forced hits, old against new: no picture and
+no state differs. Not measured on hardware.
+
+SDL_HINT_DOS_NUMBER_WALK=0 turns it off.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/floattext.cpp |  6 +++++
+ src/floattext.h   |  1 +
+ src/game.cpp      | 56 ++++++++++++++++++++++++++++++++++++++++++-----
+ src/object.cpp    |  4 ++++
+ src/object.h      |  9 ++++++++
+ 5 files changed, 71 insertions(+), 5 deletions(-)
+
+diff --git a/src/floattext.cpp b/src/floattext.cpp
+index e18198b..24e7670 100644
+--- a/src/floattext.cpp
++++ b/src/floattext.cpp
+@@ -181,6 +181,12 @@ void FloatText::FollowOwners()
+     n.dir    = o->dir;
+     n.known  = true;
+   }
++  FollowBusy();
++}
++
++// the second half of the above, alone when patch 0372 has noted the places already
++void FloatText::FollowBusy()
++{
+   if (!num_busy)
+     return;
+   for (FloatText *ft = first; ft; ft = ft->next)
+diff --git a/src/floattext.h b/src/floattext.h
+index bff0338..9704f8c 100644
+--- a/src/floattext.h
++++ b/src/floattext.h
+@@ -42,6 +42,7 @@ public:
+   static void DeleteAll();
+   static void ResetAll(void);
+   static void FollowOwners(); // patch 0356
++  static void FollowBusy();   // patch 0372
+ 
+   bool ObjectDestroyed;
+   // DOS-PORT (patch 0356): the object this number belongs to while it is on the
+diff --git a/src/game.cpp b/src/game.cpp
+index 46b3455..e415140 100644
+--- a/src/game.cpp
++++ b/src/game.cpp
+@@ -467,7 +467,7 @@ bool shake_ft_active()
+   return g_shake_ft == 1;
+ }
+ 
+-static void _step_shake(Object *o)
++static inline void _step_shake(Object *o)
+ {
+   if (o->shaketime)
+   {
+@@ -483,6 +483,41 @@ static void _step_shake(Object *o)
+   }
+ }
+ 
++// DOS-PORT (patch 0372): one walk over the objects for the damage numbers at the
++// end of a tick, not two.
++//
++// The hit shake (0335) and the note of where each object is (0356) each went over
++// every object of the room. The note alone took 0.14 ms of a picture in Sand Zone
++// on a Pentium OverDrive 83, 0.33 ms in the slow ones (stack profile, 2026-12-23):
++// it read two cache lines of each of the 162 objects and wrote to a third. Now one
++// walk does both, and only an object that can show a number (FLAG_SHOW_FLOATTEXT) or
++// still has a hit to show is noted. For all others one cache line is read and
++// nothing is written.
++// Strict-"0" killswitch: SDL_HINT_DOS_NUMBER_WALK=0.
++static bool number_walk_on()
++{
++  static const bool v = []() {
++    const char *e = std::getenv("SDL_HINT_DOS_NUMBER_WALK");
++    const bool on = !(e && e[0] == '0' && e[1] == 0);
++    LOG_INFO("one walk for the damage numbers: {} (SDL_HINT_DOS_NUMBER_WALK=0 turns this off)", on ? "ENABLED (default)" : "DISABLED");
++    return on;
++  }();
++  return v;
++}
++
++static void _number_walk()
++{
++  for (Object *o = lowestobject; o != NULL; o = o->higher)
++  {
++    if (!(o->flags & FLAG_SHOW_FLOATTEXT) && !o->shaketime && o->DamageWaiting <= 0)
++      continue;
++    if (o == player)
++      continue;
++    _step_shake(o); // may start a number, at the place noted a tick ago
++    o->NoteNumberPlace();
++  }
++}
++
+ // True while the current draw follows GM_NORMAL logic ticks run by the
+ // fixed-timestep split, i.e. when per-tick steps have already been taken.
+ bool ft_split_draw_active()
+@@ -590,6 +625,8 @@ bool menu_slide_ft_active()
+ // foreclosure of the wave-36 -28 fps drawcall-coupling trap.
+ void Game::tick_state(void)
+ {
++  bool places_noted = false; // patch 0372
++
+   // DOS-PORT (patch 0304): engine-tick accounting on the FIXED-TIMESTEP
+   // path. EngineTickTimer used to sit only at the top of Game::tick(),
+   // which main.cpp's dispatch (`fixed_timestep_active() && game.mode ==
+@@ -660,9 +697,16 @@ void Game::tick_state(void)
+         game.showmapnametime--;
+       // patch 0335: see shake_ft_active().
+       if (fixed_timestep_active() && shake_ft_active())
+-        for (Object *o = lowestobject; o != NULL; o = o->higher)
+-          if (o != player)
+-            _step_shake(o);
++      {
++        // patch 0372: only when the note below would be taken too
++        places_noted = !game.paused && draw_steps_in_tick() && idle_numbers_skipped() && number_walk_on();
++        if (places_noted)
++          _number_walk();
++        else
++          for (Object *o = lowestobject; o != NULL; o = o->higher)
++            if (o != player)
++              _step_shake(o);
++      }
+     }
+     else
+     {
+@@ -764,7 +808,9 @@ void Game::tick_state(void)
+   {
+     // A number stays where its enemy was last seen once that enemy is gone.
+     // Taken from the last drawn frame, that place depended on the frame rate.
+-    if (idle_numbers_skipped()) // patch 0356
++    if (places_noted) // patch 0372
++      FloatText::FollowBusy();
++    else if (idle_numbers_skipped()) // patch 0356
+       FloatText::FollowOwners();
+     else
+       for (Object *o = lowestobject; o != NULL; o = o->higher)
+diff --git a/src/object.cpp b/src/object.cpp
+index 677a767..737fa61 100644
+--- a/src/object.cpp
++++ b/src/object.cpp
+@@ -254,6 +254,10 @@ void Object::ChangeType(int type)
+ 
+   int oldsprite = o->sprite;
+ 
++  // patch 0372: from now on it can show a number, and its place was not kept
++  if (!(o->flags & FLAG_SHOW_FLOATTEXT) && (objprop[type].defaultflags & FLAG_SHOW_FLOATTEXT))
++    o->NoteNumberPlace();
++
+   o->state     = 0;
+   o->substate  = 0;
+   o->frame     = 0;
+diff --git a/src/object.h b/src/object.h
+index ebef69c..9f3252e 100644
+--- a/src/object.h
++++ b/src/object.h
+@@ -219,6 +219,15 @@ public:
+     uint8_t dir;
+     bool known;
+   } number_at;
++  void NoteNumberPlace() // patch 0372
++  {
++    number_at.x      = x;
++    number_at.y      = y;
++    number_at.sprite = sprite;
++    number_at.frame  = frame;
++    number_at.dir    = dir;
++    number_at.known  = true;
++  }
+ 
+   int hp;       // remaining health
+   int damaged;  // remaining health
+-- 
+2.47.3
+
