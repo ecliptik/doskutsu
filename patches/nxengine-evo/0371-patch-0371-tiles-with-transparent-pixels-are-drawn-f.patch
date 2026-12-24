@@ -1,4 +1,4 @@
-From cb53f7b844df0927aaf6ccf6274458759127ac8d Mon Sep 17 00:00:00 2001
+From 4d0fee77021335dd9efe00ae0df4f222684aa984 Mon Sep 17 00:00:00 2001
 From: Micheal Waltz <micheal@ecliptik.com>
 Date: Wed, 23 Dec 2026 20:24:46 -0800
 Subject: [PATCH] patch 0371 -- tiles with transparent pixels are drawn from
@@ -9,16 +9,17 @@ Zone that took 1.7 ms of an 18.8 ms picture on a Pentium OverDrive 83. A tile's
 picture never changes, so each tilesheet now gets, when it is first drawn, a
 list of finished 4-, 2- and 1-byte writes for every tile: 37 writes a tile on
 average over all sheets of the game. 48 to 55 KB a sheet; the target is not read.
-Tiles cut off by the edge of the picture still go the old way.
+Tiles cut off by the edge of the picture still go the old way, and so does
+everything when there is no memory for the lists.
 Strict-"0" killswitch: SDL_HINT_DOS_TILE_OPS=0. Not yet measured on hardware.
 
 Co-Authored-By: Claude Code <noreply@anthropic.com>
 ---
  src/graphics/BlitSpans.h  |  13 ++++
- src/graphics/Renderer.cpp | 128 ++++++++++++++++++++++++++++++++++++++
- src/graphics/Surface.cpp  |  18 ++++++
+ src/graphics/Renderer.cpp | 141 ++++++++++++++++++++++++++++++++++++++
+ src/graphics/Surface.cpp  |  18 +++++
  src/graphics/Surface.h    |   6 ++
- 4 files changed, 165 insertions(+)
+ 4 files changed, 178 insertions(+)
 
 diff --git a/src/graphics/BlitSpans.h b/src/graphics/BlitSpans.h
 index 46be226..b956e53 100644
@@ -45,10 +46,17 @@ index 46be226..b956e53 100644
  }; // namespace NXE
  
 diff --git a/src/graphics/Renderer.cpp b/src/graphics/Renderer.cpp
-index 970b93c..1fbc8fa 100644
+index 970b93c..f203302 100644
 --- a/src/graphics/Renderer.cpp
 +++ b/src/graphics/Renderer.cpp
-@@ -7633,6 +7633,120 @@ static inline void _tile_mask_copy_16(Uint8 *dp, int dpitch, const Uint8 *sp, in
+@@ -1,4 +1,6 @@
+ #include <algorithm>
++#include <new>
++#include <memory>
+ #include <cassert>
+ 
+ // patch 0289: flips since process start (see the increment site below).
+@@ -7633,6 +7635,129 @@ static inline void _tile_mask_copy_16(Uint8 *dp, int dpitch, const Uint8 *sp, in
    }
  }
  
@@ -80,57 +88,66 @@ index 970b93c..1fbc8fa 100644
 +    return nullptr;
 +  const int cols = s->w / TILE_W;
 +  const int rows = s->h / TILE_H;
-+  if (cols <= 0 || rows <= 0 || cols * TILE_W != s->w || rows * TILE_H != s->h)
++  if (cols <= 0 || rows <= 0 || cols * TILE_W != s->w)
 +    return nullptr;
-+  TileOpTable *t = new TileOpTable;
-+  t->pitch       = dst_pitch;
-+  t->tile.reserve((size_t)cols * rows);
-+  std::vector<std::uint32_t> w4, w2, w1;
-+  for (int n = 0; n < cols * rows; ++n)
++  // Without memory for it the tiles are drawn as before.
++  try
 +  {
-+    const Uint8 *p = (const Uint8 *)s->pixels + (size_t)(n / cols) * TILE_H * s->pitch + (n % cols) * TILE_W;
-+    w4.clear();
-+    w2.clear();
-+    w1.clear();
-+    for (int r = 0; r < TILE_H; ++r, p += s->pitch)
-+      for (int x = 0; x < TILE_W;)
-+      {
-+        if (p[x] == colorkey)
++    std::unique_ptr<TileOpTable> t(new TileOpTable);
++    t->pitch       = dst_pitch;
++    t->tile.reserve((size_t)cols * rows);
++    std::vector<std::uint32_t> w4, w2, w1;
++    for (int n = 0; n < cols * rows; ++n)
++    {
++      const Uint8 *p = (const Uint8 *)s->pixels + (size_t)(n / cols) * TILE_H * s->pitch + (n % cols) * TILE_W;
++      w4.clear();
++      w2.clear();
++      w1.clear();
++      for (int r = 0; r < TILE_H; ++r, p += s->pitch)
++        for (int x = 0; x < TILE_W;)
 +        {
-+          ++x;
-+          continue;
++          if (p[x] == colorkey)
++          {
++            ++x;
++            continue;
++          }
++          int len = 1;
++          while (len < 4 && x + len < TILE_W && p[x + len] != colorkey)
++            ++len;
++          const std::uint32_t at = (std::uint32_t)(r * dst_pitch + x);
++          if (len == 4)
++          {
++            std::uint32_t v;
++            std::memcpy(&v, p + x, 4);
++            w4.push_back(at);
++            w4.push_back(v);
++          }
++          else if (len >= 2)
++          {
++            len = 2;
++            std::uint16_t v;
++            std::memcpy(&v, p + x, 2);
++            w2.push_back(at << 16 | v);
++          }
++          else
++            w1.push_back(at << 16 | p[x]);
++          x += len;
 +        }
-+        int len = 1;
-+        while (len < 4 && x + len < TILE_W && p[x + len] != colorkey)
-+          ++len;
-+        const std::uint32_t at = (std::uint32_t)(r * dst_pitch + x);
-+        if (len == 4)
-+        {
-+          std::uint32_t v;
-+          std::memcpy(&v, p + x, 4);
-+          w4.push_back(at);
-+          w4.push_back(v);
-+        }
-+        else if (len >= 2)
-+        {
-+          len = 2;
-+          std::uint16_t v;
-+          std::memcpy(&v, p + x, 2);
-+          w2.push_back(at << 16 | v);
-+        }
-+        else
-+          w1.push_back(at << 16 | p[x]);
-+        x += len;
-+      }
-+    t->tile.push_back((std::uint32_t)t->ops.size());
-+    t->ops.push_back((std::uint32_t)(w4.size() / 2 | w2.size() << 8 | w1.size() << 16));
-+    t->ops.insert(t->ops.end(), w4.begin(), w4.end());
-+    t->ops.insert(t->ops.end(), w2.begin(), w2.end());
-+    t->ops.insert(t->ops.end(), w1.begin(), w1.end());
++      t->tile.push_back((std::uint32_t)t->ops.size());
++      t->ops.push_back((std::uint32_t)(w4.size() / 2 | w2.size() << 8 | w1.size() << 16));
++      t->ops.insert(t->ops.end(), w4.begin(), w4.end());
++      t->ops.insert(t->ops.end(), w2.begin(), w2.end());
++      t->ops.insert(t->ops.end(), w1.begin(), w1.end());
++    }
++    t->ops.shrink_to_fit();
++    LOG_INFO("tile lists: {}x{} tiles, {} bytes", cols, rows, t->ops.size() * 4);
++    return t.release();
 +  }
-+  t->ops.shrink_to_fit();
-+  LOG_INFO("tile lists: {}x{} tiles, {} bytes", cols, rows, t->ops.size() * 4);
-+  return t;
++  catch (const std::bad_alloc &)
++  {
++    LOG_WARN("tile lists: not enough memory, drawing pixel by pixel");
++    return nullptr;
++  }
 +}
 +
 +static __attribute__((noinline, hot)) void _tile_ops_draw(Uint8 *d, const std::uint32_t *p)
@@ -169,7 +186,7 @@ index 970b93c..1fbc8fa 100644
  static inline bool _blit_indexed(SDL_Surface *dst, SDL_Surface *src,
                                   SDL_Rect srcrect, SDL_Rect dstrect,
                                   Uint8 colorkey, bool has_colorkey,
-@@ -9054,6 +9168,20 @@ void Renderer::drawTileFast(Surface *src, int dstx, int dsty, int srcx, int srcy
+@@ -9054,6 +9179,22 @@ void Renderer::drawTileFast(Surface *src, int dstx, int dsty, int srcx, int srcy
          _tdc_done = true;
        }
      }
@@ -180,10 +197,12 @@ index 970b93c..1fbc8fa 100644
 +        srcrect.x < _tf_src->w && srcrect.y < _tf_src->h && dstrect.x >= 0 && dstrect.y >= 0 &&
 +        dstrect.x + TILE_W <= _tf_dst->w && dstrect.y + TILE_H <= _tf_dst->h)
 +    {
-+      if (const TileOpTable *_to = src->tileOpTable(_tf_dst->pitch))
++      const size_t _tn = (size_t)(srcrect.y / TILE_H) * (_tf_src->w / TILE_W) + srcrect.x / TILE_W;
++      const TileOpTable *_to = src->tileOpTable(_tf_dst->pitch);
++      if (_to && _tn < _to->tile.size())  // a sheet's last row can be cut off (PrtBarr, PrtGard)
 +      {
 +        _tile_ops_draw((Uint8 *)_tf_dst->pixels + (std::ptrdiff_t)dstrect.y * _tf_dst->pitch + dstrect.x,
-+                       &_to->ops[_to->tile[(srcrect.y / TILE_H) * (_tf_src->w / TILE_W) + srcrect.x / TILE_W]]);
++                       &_to->ops[_to->tile[_tn]]);
 +        _tdc_done = true;
 +      }
 +    }
