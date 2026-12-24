@@ -1,0 +1,53 @@
+From e6f75d13a8fc63bd219f54db3abe14d2e5d20e1e Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Thu, 24 Dec 2026 10:47:55 -0800
+Subject: [PATCH] dos: patch 0132 -- the backend log is written only if a line
+ waits
+
+dos_port_dbg_flush_point() committed the file each time it was called, also
+with nothing new in it. DOS can write the directory entry for that. The engine
+now calls it at every stage load of a player's run (nx 0374), so an empty call
+has to cost nothing.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/video/dos/SDL_dosdbg.c | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/src/video/dos/SDL_dosdbg.c b/src/video/dos/SDL_dosdbg.c
+index 4e2533e5b..918643f35 100644
+--- a/src/video/dos/SDL_dosdbg.c
++++ b/src/video/dos/SDL_dosdbg.c
+@@ -116,12 +116,16 @@ static const char *dos_port_dbg_resolve_path(void)
+ #define DOS_PORT_DBG_BUFSZ (64 * 1024)
+ static int g_dbg_buffered = 0;   // 1 after the first flush point
+ static int g_dbg_sync = -1;      // DOS_PORT_LOG_SYNC=1, read once
++static int g_dbg_waiting = 0;    // SDL/0132: 1 while lines wait in the buffer
+ 
+ static void dos_port_dbg_commit(void)
+ {
+-    if (g_dbg_log) {
++    // DOS-PORT patch SDL/0132: nothing written since the last commit, nothing
++    // to do. DOS can write the directory entry for an fsync with no new data.
++    if (g_dbg_log && g_dbg_waiting) {
+         fflush(g_dbg_log);
+         fsync(fileno(g_dbg_log));
++        g_dbg_waiting = 0;
+     }
+ }
+ 
+@@ -169,9 +173,9 @@ void dos_port_dbg_vlog(const char *fmt, va_list ap)
+     if (len == 0 || fmt[len - 1] != '\n') {
+         fputc('\n', g_dbg_log);
+     }
++    g_dbg_waiting = 1; // SDL/0132
+     if (!g_dbg_buffered) {
+-        fflush(g_dbg_log);
+-        fsync(fileno(g_dbg_log));
++        dos_port_dbg_commit();
+     }
+ }
+ 
+-- 
+2.47.3
+

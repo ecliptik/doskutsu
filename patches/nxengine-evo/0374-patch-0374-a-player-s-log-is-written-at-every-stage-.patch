@@ -1,0 +1,92 @@
+From a5dfef04f48d03b002228e43be2eb9ac83b3a57b Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Thu, 24 Dec 2026 10:47:54 -0800
+Subject: [PATCH] patch 0374 -- a player's log is written at every stage load
+ again
+
+Since 0348 the logs were written at the first stage load, when the buffer is
+half full, and at exit. That was for tagged runs, which log a lot. A player's
+run has hardly any lines, and after a hang the few that count could be missing.
+Without a tag both logs are written at every stage load again, but only if a
+line waits. A WARN or worse now also writes SDL's log. Tagged and verbose runs
+are as before at stage loads. Needs SDL/0132.
+
+The time of an untagged stage load on a real machine is not measured yet.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/Utils/Logger.cpp | 14 ++++++++++++--
+ src/map.cpp          |  4 ++--
+ 2 files changed, 14 insertions(+), 4 deletions(-)
+
+diff --git a/src/Utils/Logger.cpp b/src/Utils/Logger.cpp
+index a5321ec..f44c1a7 100644
+--- a/src/Utils/Logger.cpp
++++ b/src/Utils/Logger.cpp
+@@ -61,6 +61,11 @@ namespace Logger
+   // commits only if the buffer is over half full, so that it never has to
+   // write in the middle of play. A hard reset loses the lines since the last
+   // commit; DOS_PORT_LOG_ROOMS=1 commits at every stage load again.
++  //
++  // DOS-PORT (patch 0374): that rule is for tagged and verbose runs only. A
++  // player's run (level WARN) commits both logs at every stage load again, and
++  // only what is waiting, so mostly the engine log costs nothing. And a WARN or
++  // worse commits SDL's log too: what led up to it is often there.
+   static int         djgpp_log_rooms   = -1;
+   static std::size_t djgpp_log_pending = 0;
+ 
+@@ -84,6 +89,8 @@ namespace Logger
+       if (now)
+         djgpp_log_commit();
+     }
++    if (now && djgpp_log_buffered)
++      dos_port_dbg_flush_point(); // patch 0374: writes only if a line waits (SDL/0132)
+     if (now)
+       std::fwrite(data, 1, size, stderr);
+   }
+@@ -97,7 +104,8 @@ namespace Logger
+       e = std::getenv("DOS_PORT_LOG_ROOMS"); // patch 0348
+       djgpp_log_rooms = (e && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+     }
+-    if (djgpp_log_buffered && !djgpp_log_rooms && djgpp_log_pending < DJGPP_LOG_BUFSZ / 2)
++    const bool player = djgpp_log_level >= DJGPP_LOG_LEVEL_WARN; // patch 0374
++    if (djgpp_log_buffered && !player && !djgpp_log_rooms && djgpp_log_pending < DJGPP_LOG_BUFSZ / 2)
+       return; // patch 0348
+     if (!djgpp_log_buffered && !djgpp_log_sync && djgpp_log_fp)
+     {
+@@ -107,7 +115,8 @@ namespace Logger
+                "stage load, DOS_PORT_LOG_SYNC=1 every line");
+       djgpp_log_buffered = true;
+     }
+-    djgpp_log_commit();
++    if (!player || djgpp_log_pending)
++      djgpp_log_commit();
+     dos_port_dbg_flush_point();
+   }
+ 
+@@ -204,6 +213,7 @@ namespace Logger
+                    (djgpp_log_level == DJGPP_LOG_LEVEL_WARN) ? "WARN" : "INFO",
+                    logpath.c_str());
+       std::fflush(djgpp_log_fp);
++      djgpp_log_pending = 1; // patch 0374: this line isn't on the disk yet
+     }
+ #else
+     sinks.push_back(std::make_shared<spdlog::sinks::stdout_color_sink_mt>());
+diff --git a/src/map.cpp b/src/map.cpp
+index b87844d..738fa6d 100644
+--- a/src/map.cpp
++++ b/src/map.cpp
+@@ -1683,8 +1683,8 @@ bool load_stage(int stage_no)
+   LOG_INFO(" >> Entering stage {}: '{}'.", stage_no, stages[stage_no].stagename);
+ #ifdef __DJGPP__
+   // DOS-PORT (patch 0333): commit the logs here, where the load already
+-  // costs a pause, instead of line by line during play. Since patch 0348 only
+-  // the first time and when the buffer is over half full.
++  // costs a pause, instead of line by line during play. Since patch 0348 a
++  // tagged run does it only the first time and when the buffer is over half full.
+   NXE::Utils::Logger::djgpp_log_flush_point();
+ #endif
+   game.curmap = stage_no; // do it now so onspawn events will have it
+-- 
+2.47.3
+
