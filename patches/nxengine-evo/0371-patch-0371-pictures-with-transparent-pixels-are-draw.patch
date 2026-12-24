@@ -1,0 +1,104 @@
+From 1ddb26ae79a5122026a2f1f1e1dd28a6ac7f4494 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Wed, 23 Dec 2026 20:01:22 -0800
+Subject: [PATCH] patch 0371 -- pictures with transparent pixels are drawn 4
+ pixels at a time
+
+The loop in _blit_indexed asks and stores one pixel after the other. It draws
+every tile with a transparent pixel and every sprite, and took 2.7 ms of an
+18.8 ms picture in Sand Zone on a Pentium OverDrive 83, only 0.4 ms of that
+waiting for the source.
+Now 4 source pixels are read at once: all transparent is skipped, none
+transparent is one store, mixed goes byte by byte from the register. The target
+is never read and every 4-byte store is aligned (0344 did neither).
+Strict-"0" killswitch: SDL_HINT_DOS_KEY_BY4=0. Not yet measured on hardware.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/graphics/Renderer.cpp | 63 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 63 insertions(+)
+
+diff --git a/src/graphics/Renderer.cpp b/src/graphics/Renderer.cpp
+index 970b93c..cbaf9ca 100644
+--- a/src/graphics/Renderer.cpp
++++ b/src/graphics/Renderer.cpp
+@@ -7633,6 +7633,65 @@ static inline void _tile_mask_copy_16(Uint8 *dp, int dpitch, const Uint8 *sp, in
+   }
+ }
+ 
++// DOS-PORT (patch 0371): pictures with transparent pixels, 4 pixels at a time.
++//
++// The loop in _blit_indexed asks and stores one pixel after the other. It draws
++// every tile with a transparent pixel and every sprite, and took 2.7 ms of an
++// 18.8 ms picture in Sand Zone on a Pentium OverDrive 83, only 0.4 ms of that
++// waiting for the source (stack profile by instruction, 2026-12-23).
++//
++// Here 4 source pixels are read at once: all transparent = nothing to do, none
++// transparent = one store, mixed = the bytes one by one from the register. The
++// target is never read and every 4-byte store is aligned; patch 0344 did
++// neither and gained next to nothing at three of four positions.
++// Only for colorkey 0. Strict-"0" killswitch: SDL_HINT_DOS_KEY_BY4=0.
++static bool key_by4_enabled()
++{
++  static const bool v = []() {
++    const bool on = !_strict_falsy_env("SDL_HINT_DOS_KEY_BY4");
++    LOG_INFO("transparent pictures drawn 4 pixels at a time: {} (SDL_HINT_DOS_KEY_BY4=0 turns this off)",
++             on ? "ENABLED (default)" : "DISABLED");
++    return on;
++  }();
++  return v;
++}
++
++static __attribute__((noinline, hot)) void _key0_copy_by4(Uint8 *d, int dpitch, const Uint8 *s, int spitch, int cols, int rows)
++{
++  do
++  {
++    Uint8 *a       = d;
++    const Uint8 *b = s;
++    int n          = cols;
++#pragma GCC unroll 1
++    for (; ((std::uintptr_t)a & 3u) && n; ++a, ++b, --n)
++      if (*b) *a = *b;
++#pragma GCC unroll 1
++    for (; n >= 4; a += 4, b += 4, n -= 4)
++    {
++      Uint32 v;
++      std::memcpy(&v, b, 4);
++      if (!v)
++        continue;
++      if (!((v - 0x01010101u) & ~v & 0x80808080u)) // no byte is 0
++      {
++        std::memcpy(a, &v, 4);
++        continue;
++      }
++      if (v & 0xFFu) a[0] = (Uint8)v;
++      if (v & 0xFF00u) a[1] = (Uint8)(v >> 8);
++      v >>= 16;
++      if (v & 0xFFu) a[2] = (Uint8)v;
++      if (v & 0xFF00u) a[3] = (Uint8)(v >> 8);
++    }
++#pragma GCC unroll 1
++    for (; n; ++a, ++b, --n)
++      if (*b) *a = *b;
++    d += dpitch;
++    s += spitch;
++  } while (--rows);
++}
++
+ static inline bool _blit_indexed(SDL_Surface *dst, SDL_Surface *src,
+                                  SDL_Rect srcrect, SDL_Rect dstrect,
+                                  Uint8 colorkey, bool has_colorkey,
+@@ -7779,6 +7838,10 @@ static inline bool _blit_indexed(SDL_Surface *dst, SDL_Surface *src,
+     }
+     _bd_px_total[cc] += (Uint64)rows * (Uint64)cols;
+   }
++  else if (has_colorkey && colorkey == 0 && key_by4_enabled())
++  {
++    _key0_copy_by4(dp, dst_pitch, sp, src_pitch, cols, rows); // patch 0371
++  }
+   else if (has_colorkey)
+   {
+     for (int row = 0; row < rows; ++row)
+-- 
+2.47.3
+
