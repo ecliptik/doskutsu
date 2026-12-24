@@ -1,0 +1,255 @@
+From cb53f7b844df0927aaf6ccf6274458759127ac8d Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Wed, 23 Dec 2026 20:24:46 -0800
+Subject: [PATCH] patch 0371 -- tiles with transparent pixels are drawn from
+ lists of writes
+
+_blit_indexed asks 256 times per tile whether a pixel is transparent. In Sand
+Zone that took 1.7 ms of an 18.8 ms picture on a Pentium OverDrive 83. A tile's
+picture never changes, so each tilesheet now gets, when it is first drawn, a
+list of finished 4-, 2- and 1-byte writes for every tile: 37 writes a tile on
+average over all sheets of the game. 48 to 55 KB a sheet; the target is not read.
+Tiles cut off by the edge of the picture still go the old way.
+Strict-"0" killswitch: SDL_HINT_DOS_TILE_OPS=0. Not yet measured on hardware.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/graphics/BlitSpans.h  |  13 ++++
+ src/graphics/Renderer.cpp | 128 ++++++++++++++++++++++++++++++++++++++
+ src/graphics/Surface.cpp  |  18 ++++++
+ src/graphics/Surface.h    |   6 ++
+ 4 files changed, 165 insertions(+)
+
+diff --git a/src/graphics/BlitSpans.h b/src/graphics/BlitSpans.h
+index 46be226..b956e53 100644
+--- a/src/graphics/BlitSpans.h
++++ b/src/graphics/BlitSpans.h
+@@ -90,6 +90,19 @@ unsigned char *build_opaque_tile_table(SDL_Surface *s, std::uint8_t colorkey);
+ bool tile_mask_copy_enabled();
+ unsigned char *build_tile_mask_table(SDL_Surface *s, std::uint8_t colorkey);
+ 
++// DOS-PORT (patch 0371): every tile of a sheet as a list of finished writes.
++// tile[n] = where tile n begins in ops. There: one word with the number of
++// 4-, 2- and 1-byte writes (bits 0-7, 8-15, 16-23), then the 4-byte writes
++// (distance from the tile's top left corner, value), then the 2- and the 1-byte
++// writes (distance << 16 | value). Distances hold for one pitch of the target.
++struct TileOpTable
++{
++  int pitch;
++  std::vector<std::uint32_t> tile, ops;
++};
++bool tile_ops_enabled();
++TileOpTable *build_tile_op_table(SDL_Surface *s, std::uint8_t colorkey, int dst_pitch);
++
+ }; // namespace Graphics
+ }; // namespace NXE
+ 
+diff --git a/src/graphics/Renderer.cpp b/src/graphics/Renderer.cpp
+index 970b93c..1fbc8fa 100644
+--- a/src/graphics/Renderer.cpp
++++ b/src/graphics/Renderer.cpp
+@@ -7633,6 +7633,120 @@ static inline void _tile_mask_copy_16(Uint8 *dp, int dpitch, const Uint8 *sp, in
+   }
+ }
+ 
++// DOS-PORT (patch 0371): tiles with transparent pixels as lists of writes.
++//
++// _blit_indexed asks 256 times per tile whether a pixel is transparent. In Sand
++// Zone that took 1.7 ms of an 18.8 ms picture on a Pentium OverDrive 83 (stack
++// profile, 2026-12-23). A tile's picture never changes, so the answers are
++// worked out once: what is left to do is a list of 4-, 2- and 1-byte writes.
++// Four pixels at a time with a test each (as in 0344) doesn't help here: in Sand
++// Zone 41 % of the groups are mixed, 42 % empty and only 17 % solid.
++//
++// Tiles cut off by the edge of the picture still go through _blit_indexed.
++// Strict-"0" killswitch: SDL_HINT_DOS_TILE_OPS=0.
++bool tile_ops_enabled()
++{
++  static const bool v = []() {
++    const bool on = !_strict_falsy_env("SDL_HINT_DOS_TILE_OPS");
++    LOG_INFO("tiles with transparent pixels drawn from lists of writes: {} (SDL_HINT_DOS_TILE_OPS=0 turns this off)",
++             on ? "ENABLED (default)" : "DISABLED");
++    return on;
++  }();
++  return v;
++}
++
++TileOpTable *build_tile_op_table(SDL_Surface *s, std::uint8_t colorkey, int dst_pitch)
++{
++  if (!s || !s->pixels || s->format != SDL_PIXELFORMAT_INDEX8 || dst_pitch < TILE_W || dst_pitch * TILE_H > 65535)
++    return nullptr;
++  const int cols = s->w / TILE_W;
++  const int rows = s->h / TILE_H;
++  if (cols <= 0 || rows <= 0 || cols * TILE_W != s->w || rows * TILE_H != s->h)
++    return nullptr;
++  TileOpTable *t = new TileOpTable;
++  t->pitch       = dst_pitch;
++  t->tile.reserve((size_t)cols * rows);
++  std::vector<std::uint32_t> w4, w2, w1;
++  for (int n = 0; n < cols * rows; ++n)
++  {
++    const Uint8 *p = (const Uint8 *)s->pixels + (size_t)(n / cols) * TILE_H * s->pitch + (n % cols) * TILE_W;
++    w4.clear();
++    w2.clear();
++    w1.clear();
++    for (int r = 0; r < TILE_H; ++r, p += s->pitch)
++      for (int x = 0; x < TILE_W;)
++      {
++        if (p[x] == colorkey)
++        {
++          ++x;
++          continue;
++        }
++        int len = 1;
++        while (len < 4 && x + len < TILE_W && p[x + len] != colorkey)
++          ++len;
++        const std::uint32_t at = (std::uint32_t)(r * dst_pitch + x);
++        if (len == 4)
++        {
++          std::uint32_t v;
++          std::memcpy(&v, p + x, 4);
++          w4.push_back(at);
++          w4.push_back(v);
++        }
++        else if (len >= 2)
++        {
++          len = 2;
++          std::uint16_t v;
++          std::memcpy(&v, p + x, 2);
++          w2.push_back(at << 16 | v);
++        }
++        else
++          w1.push_back(at << 16 | p[x]);
++        x += len;
++      }
++    t->tile.push_back((std::uint32_t)t->ops.size());
++    t->ops.push_back((std::uint32_t)(w4.size() / 2 | w2.size() << 8 | w1.size() << 16));
++    t->ops.insert(t->ops.end(), w4.begin(), w4.end());
++    t->ops.insert(t->ops.end(), w2.begin(), w2.end());
++    t->ops.insert(t->ops.end(), w1.begin(), w1.end());
++  }
++  t->ops.shrink_to_fit();
++  LOG_INFO("tile lists: {}x{} tiles, {} bytes", cols, rows, t->ops.size() * 4);
++  return t;
++}
++
++static __attribute__((noinline, hot)) void _tile_ops_draw(Uint8 *d, const std::uint32_t *p)
++{
++  const std::uint32_t h = *p++;
++  if (int n = h & 0xFF)
++  {
++#pragma GCC unroll 1
++    do
++    {
++      std::memcpy(d + p[0], &p[1], 4);
++      p += 2;
++    } while (--n);
++  }
++  if (int n = h >> 8 & 0xFF)
++  {
++#pragma GCC unroll 1
++    do
++    {
++      const std::uint32_t v = *p++;
++      const std::uint16_t c = (std::uint16_t)v;
++      std::memcpy(d + (v >> 16), &c, 2);
++    } while (--n);
++  }
++  if (int n = h >> 16)
++  {
++#pragma GCC unroll 1
++    do
++    {
++      const std::uint32_t v = *p++;
++      d[v >> 16]            = (Uint8)v;
++    } while (--n);
++  }
++}
++
+ static inline bool _blit_indexed(SDL_Surface *dst, SDL_Surface *src,
+                                  SDL_Rect srcrect, SDL_Rect dstrect,
+                                  Uint8 colorkey, bool has_colorkey,
+@@ -9054,6 +9168,20 @@ void Renderer::drawTileFast(Surface *src, int dstx, int dsty, int srcx, int srcy
+         _tdc_done = true;
+       }
+     }
++    // DOS-PORT (patch 0371): a tile with transparent pixels that is wholly on
++    // the picture. srcrect/dstrect are only smaller than a tile if it was cut.
++    if (!_tdc_done && tile_ops_enabled() && srcrect.w == TILE_W && srcrect.h == TILE_H &&
++        !(srcrect.x & (TILE_W - 1)) && !(srcrect.y & (TILE_H - 1)) && srcrect.x >= 0 && srcrect.y >= 0 &&
++        srcrect.x < _tf_src->w && srcrect.y < _tf_src->h && dstrect.x >= 0 && dstrect.y >= 0 &&
++        dstrect.x + TILE_W <= _tf_dst->w && dstrect.y + TILE_H <= _tf_dst->h)
++    {
++      if (const TileOpTable *_to = src->tileOpTable(_tf_dst->pitch))
++      {
++        _tile_ops_draw((Uint8 *)_tf_dst->pixels + (std::ptrdiff_t)dstrect.y * _tf_dst->pitch + dstrect.x,
++                       &_to->ops[_to->tile[(srcrect.y / TILE_H) * (_tf_src->w / TILE_W) + srcrect.x / TILE_W]]);
++        _tdc_done = true;
++      }
++    }
+     // DOS-PORT (patch 0344): tiles with transparent pixels or cut off by the
+     // edge. dstx/dsty/srcx/srcy are the caller's unclipped values.
+     if (!_tdc_done && srcx >= 0 && srcy >= 0 &&
+diff --git a/src/graphics/Surface.cpp b/src/graphics/Surface.cpp
+index 23026bf..860dcca 100644
+--- a/src/graphics/Surface.cpp
++++ b/src/graphics/Surface.cpp
+@@ -702,6 +702,20 @@ const unsigned char *Surface::tileMaskTable()
+   return _tile_mask_table;
+ }
+ 
++// DOS-PORT (patch 0371): lazily built, once per surface and target pitch.
++const TileOpTable *Surface::tileOpTable(int dst_pitch)
++{
++  if (!_tile_op_table_built || (_tile_op_table && _tile_op_table->pitch != dst_pitch))
++  {
++    _tile_op_table_built = true;
++    delete _tile_op_table;
++    _tile_op_table = nullptr;
++    if (_surface_cpu && _has_colorkey && _surface_cpu->format == SDL_PIXELFORMAT_INDEX8)
++      _tile_op_table = build_tile_op_table(_surface_cpu, (Uint8)_colorkey, dst_pitch);
++  }
++  return _tile_op_table;
++}
++
+ void Surface::cleanup()
+ {
+   if (_texture)
+@@ -732,6 +746,10 @@ void Surface::cleanup()
+   delete[] _tile_mask_table;
+   _tile_mask_table = nullptr;
+   _tile_mask_table_built = false;
++  // DOS-PORT (patch 0371): same lifetime.
++  delete _tile_op_table;
++  _tile_op_table = nullptr;
++  _tile_op_table_built = false;
+   _has_colorkey = false;
+   _colorkey = 0;
+ }
+diff --git a/src/graphics/Surface.h b/src/graphics/Surface.h
+index caea79f..17578fb 100644
+--- a/src/graphics/Surface.h
++++ b/src/graphics/Surface.h
+@@ -95,6 +95,10 @@ public:
+     // DOS-PORT (patch 0344): per-tile 4-pixel masks, same lazy build and lifetime.
+     const unsigned char *tileMaskTable();
+ 
++    // DOS-PORT (patch 0371): the sheet's tiles as lists of writes for a target of
++    // this pitch; nullptr = not possible. Same lazy build and lifetime.
++    const TileOpTable *tileOpTable(int dst_pitch);
++
+ private:
+   void cleanup();
+ 
+@@ -118,6 +122,8 @@ private:
+   bool _opaque_tile_table_built = false;
+   unsigned char *_tile_mask_table = nullptr;  // patch 0344
+   bool _tile_mask_table_built = false;
++  TileOpTable *_tile_op_table = nullptr;  // patch 0371
++  bool _tile_op_table_built = false;
+   bool _span_table_built = false;
+   int _width;
+   int _height;
+-- 
+2.47.3
+
