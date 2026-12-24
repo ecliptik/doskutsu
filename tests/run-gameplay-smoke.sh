@@ -197,6 +197,11 @@ rm -f "$REPO_ROOT/build/stage/LOGS/DEBUG.LOG" \
 # AFTER this point.)
 rm -f "$REPO_ROOT/build/stage/DOSKUTSU.CFG"
 
+# The banners are read after DOSBox-X was killed, not after a clean exit. Since
+# patch 0348 the engine holds its log back until it exits, so without this the
+# lines from play never reach the disk and REQUIRED banners look absent.
+export DOSKUTSU_EXTRA_SET="DOS_PORT_LOG_SYNC=1${DOSKUTSU_EXTRA_SET:+ $DOSKUTSU_EXTRA_SET}"
+
 log "launching DOSBox-X (flags: ${LAUNCHER_FLAGS[*]})"
 "$LAUNCHER" "${LAUNCHER_FLAGS[@]}" >"$OUT_DIR/launcher.log" 2>&1 &
 LAUNCH_PID=$!
