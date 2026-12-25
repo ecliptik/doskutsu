@@ -111,7 +111,12 @@ fail() { echo "[setup-e2e]   FAIL: $*" | tee -a "$RESULTS"; }
 cleanup() {
   dbx_kill_conf "$CURRENT_CONF" >/dev/null 2>&1 || true
   pulse_sink_down 2>/dev/null || true
-  if [[ -n "$XVFB_PID" ]]; then kill "$XVFB_PID" >/dev/null 2>&1 || true; fi
+  # Wait for it to go: it removes its own lock file, and a run inside a
+  # private PID namespace ends (and kills everything) with this script.
+  if [[ -n "$XVFB_PID" ]]; then
+    kill "$XVFB_PID" >/dev/null 2>&1 || true
+    wait "$XVFB_PID" 2>/dev/null || true
+  fi
 }
 trap cleanup EXIT
 
@@ -503,6 +508,23 @@ run_setup_phase() {
   assert_profile_video_speed || note_fail   # DF-UX Phase 2 startup bench witness
 }
 
+# wait_song_batch -- the first start of a new build with Organya converts every
+# song to CACHE before the intro (a minute or more on a busy host). A fixed wait
+# then ends inside the conversion, and every banner after it is "NOT found".
+# Watch the log (DOS_PORT_LOG_SYNC=1) until the batch is over, 10 minutes at most,
+# then give the boot its normal wait again.
+wait_song_batch() {
+  local log="$STAGE_DIR/LOGS/DEBUG.LOG" i
+  grep -aq 'auto-precache: cache not marked complete' "$log" 2>/dev/null || return 0
+  log "  first start of this build: waiting for the song conversion..."
+  for i in $(seq 1 600); do
+    grep -aqE 'auto-precache: (COMPLETE|ESC)' "$log" && { log "  song conversion over after about $i s"; sleep 8; return 0; }
+    pgrep -x dosbox-x >/dev/null 2>&1 || break
+    sleep 1
+  done
+  fail "song conversion did not end"; note_fail
+}
+
 # run_dos_port_phase <name> [capture] -- launch DOSKUTSU.EXE with the written
 # CFG; collect logs. If "capture" passed, start wave capture for the audio test.
 run_dos_port_phase() {
@@ -527,6 +549,7 @@ run_dos_port_phase() {
   else
     launch_dosbox "$CONF_FAST" -c 'DOSKUTSU.EXE' || { note_fail; return 1; }
     sleep 8                                    # boot to title + emit banners
+    wait_song_batch
   fi
   shoot "${name}-03-doskutsu"
   kill_dosbox
