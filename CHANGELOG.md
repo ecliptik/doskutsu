@@ -5,6 +5,43 @@ All notable changes to DOSKUTSU are documented here. Format follows [Keep a Chan
 Per-wave performance detail, measurement logs, and analysis live in the project's
 internal docs and git history; this file keeps the user-facing summary.
 
+## [1.8.5] - 2026-12-25
+
+One repair: closing Options could end the game.
+
+### Fixed
+
+- **Closing Options could end the game.** If you opened Options from the pause
+  menu and went straight back into play, the game could drop to DOS without a
+  message, or the whole computer could hang. Everything since your last save
+  was gone. It happens when the computer draws the last picture of the menu
+  and saves the settings in less than a fiftieth of a second. A fast machine
+  or a disk cache makes that more likely. In DOSBox-X at high speed 1.8.4
+  broke off every time we tried it, and 1.6.3 and 1.8.3 did it too; going by
+  the source, every release since 1.0.0 has the fault. Nobody has
+  reported it, and we have not seen it on a real machine.
+
+As before, one black picture is drawn when the pause menu closes. After
+Options there could be several; now it is one there too.
+
+Your saves and settings work as before.
+
+### Tested
+
+- In DOSBox-X only. This release has not been tried on a real machine.
+- Closing Options in three ways, 20 times each, at two speeds: 1.8.4 broke
+  off 120 times out of 120, this release never. At a slow setting 1.8.4 did
+  it once too.
+- Ten closings in each of three rooms, one of them the Core under water:
+  nothing of the menu stays on the screen, and the game goes on as in 1.8.4
+  when that doesn't break off.
+- A setting changed during play is still in the settings file afterwards.
+- Eight recorded games: the same as in 1.8.4 at every step. Five of them
+  again with a sound card in the emulator: the same.
+- Under MS-DOS 6.22 on a copy of a real machine's disk: a save made with
+  1.8.4 loads, and saving, a new game, the pause menu and quitting work.
+- Not tested: a real machine, and the music by ear.
+
 ## [1.8.4] - 2026-12-24
 
 The Core fight can be seen again. Two smaller repairs: what another program
