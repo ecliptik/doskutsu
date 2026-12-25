@@ -15,6 +15,9 @@ internal docs and git history; this file keeps the user-facing summary.
   that draws the room faster than 50 pictures a second, and we have only seen
   it in DOSBox-X. 1.8.3 and 1.8.4 have this fault. When the pause menu
   closed, the same thing could show as a short black picture.
+- **The room behind the pause menu is dark again and stands still.** With 256
+  colours the darkening was missing, and enemies that had just been hit went
+  on shaking behind the menu.
 
 ## [1.8.4] - 2026-12-24
 

@@ -1,0 +1,260 @@
+From 3c1f7b32fef73c195d384ba0ab22da8ae4c1973d Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Thu, 24 Dec 2026 19:55:56 -0800
+Subject: [PATCH] patch 0377 -- the pause menu darkens the room again, once
+
+SDL has no blended fill for an 8-bit surface, so tintScreen() drew nothing.
+It now gives every pixel the palette colour closest to its own colour at
+105/255. The room stands still behind the menu, so it is drawn and darkened
+once and then put back; during a fade, and behind other screens, everything
+is drawn anew as before.
+
+For the room to stand still, a paused game counts as drawn only: until now
+hit enemies went on shaking and the status bar went on counting, once per
+picture. The tick in which the menu opens still steps the sky, so play after
+the pause shows the same pictures as without one.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/game.cpp              |  8 +++--
+ src/graphics/Renderer.cpp | 76 +++++++++++++++++++++++++++++++++++++++
+ src/graphics/Renderer.h   |  7 ++++
+ src/map.cpp               | 11 ++++--
+ src/pause/pause.cpp       | 15 ++++++++
+ 5 files changed, 113 insertions(+), 4 deletions(-)
+
+diff --git a/src/game.cpp b/src/game.cpp
+index d6138d6..66da743 100644
+--- a/src/game.cpp
++++ b/src/game.cpp
+@@ -487,7 +487,10 @@ static void _step_shake(Object *o)
+ // fixed-timestep split, i.e. when per-tick steps have already been taken.
+ bool ft_split_draw_active()
+ {
+-  return fixed_timestep_active() && game._tick_dispatch == Game::TD_GM_NORMAL_SPLIT;
++  // patch 0377: a paused game is drawn only, too. Until then hit enemies went on
++  // shaking behind the menu and the status bar went on counting, once per picture.
++  return fixed_timestep_active() && (game._tick_dispatch == Game::TD_GM_NORMAL_SPLIT ||
++                                     (game._tick_dispatch == Game::TD_PAUSED && game.mode == GM_NORMAL));
+ }
+ 
+ // DOS-PORT (patch 0347): animations that advanced where they are drawn take one
+@@ -760,7 +763,8 @@ void Game::tick_state(void)
+ 
+   // patch 0347: after the fade has advanced, which the status bar steps read,
+   // as in a 1:1 frame.
+-  if (!game.paused && draw_steps_in_tick())
++  // patch 0377: not game.paused; the tick in which the menu opens still counts
++  if (_tick_dispatch == TD_GM_NORMAL_SPLIT && draw_steps_in_tick())
+   {
+     // A number stays where its enemy was last seen once that enemy is gone.
+     // Taken from the last drawn frame, that place depended on the frame rate.
+diff --git a/src/graphics/Renderer.cpp b/src/graphics/Renderer.cpp
+index 5b5f1a4..4f1acfd 100644
+--- a/src/graphics/Renderer.cpp
++++ b/src/graphics/Renderer.cpp
+@@ -10094,6 +10094,48 @@ void Renderer::fillRect(int x1, int y1, int x2, int y2, uint8_t r, uint8_t g, ui
+   _renderer_queue_dirty = true;
+ }
+ 
++// DOS-PORT (patch 0377): the top left pixel of the 320x240 box, if the window
++// is 8-bit and everything drawn so far is in it; else NULL.
++Uint8 *Renderer::_box8()
++{
++  if (!_indexed_mode || !_master_palette || _master_palette->ncolors != 256 || scale != 1 ||
++      screenWidth != 320 || screenHeight != 240)
++    return nullptr;
++  SDL_Surface *win = _ensure_handrolled_surface(_renderer, _cached_window_surface, _renderer_queue_dirty,
++                                                _dos_center_active);
++  if (!win || win->format != SDL_PIXELFORMAT_INDEX8)
++    return nullptr;
++  return (Uint8 *)win->pixels + (size_t)(_dos_center_active ? _dos_center_oy : 0) * win->pitch +
++         (_dos_center_active ? _dos_center_ox : 0);
++}
++
++bool Renderer::keepPicture()
++{
++  const Uint8 *p = _box8();
++  if (!p)
++    return false;
++  _kept_picture.resize(320 * 240);
++  for (int y = 0; y < 240; ++y, p += _cached_window_surface->pitch)
++    std::memcpy(&_kept_picture[y * 320], p, 320);
++  return true;
++}
++
++bool Renderer::putBackPicture()
++{
++  Uint8 *p = _kept_picture.empty() ? nullptr : _box8();
++  if (!p)
++    return false;
++  for (int y = 0; y < 240; ++y, p += _cached_window_surface->pitch)
++    std::memcpy(p, &_kept_picture[y * 320], 320);
++  _record_dirty_rect(0, 0, 320, 240);
++  return true;
++}
++
++void Renderer::dropPicture()
++{
++  std::vector<Uint8>().swap(_kept_picture);
++}
++
+ void Renderer::tintScreen()
+ {
+   _DrawcallTimer _dct;  // patch 0060 -- phase timing accumulator
+@@ -10108,6 +10150,40 @@ void Renderer::tintScreen()
+   const int sw = screenWidth * scale;
+   const int sh = screenHeight * scale;
+ 
++  // DOS-PORT (patch 0377): SDL has no blended fill for an 8-bit surface and draws
++  // nothing at all. Every pixel gets the colour of the palette that comes closest
++  // to its own colour darkened by the same 150 of 255.
++  if (Uint8 *p = _box8())
++  {
++    static Uint8 dark[256];
++    static bool ready = false;
++    if (!ready)
++    {
++      const SDL_Color *c = _master_palette->colors;
++      for (int i = 0; i < 256; ++i)
++      {
++        const int r = c[i].r * 105 / 255, g = c[i].g * 105 / 255, b = c[i].b * 105 / 255;
++        int best = 0x7fffffff;
++        for (int k = 0; k < 256; ++k)
++        {
++          const int dr = c[k].r - r, dg = c[k].g - g, db = c[k].b - b, d = dr * dr + dg * dg + db * db;
++          if (d < best) { best = d; dark[i] = (Uint8)k; }
++        }
++      }
++      ready = true;
++    }
++    for (int y = 0; y < 240; ++y, p += _cached_window_surface->pitch)
++      for (int x = 0; x < 320; x += 4)
++      {
++        Uint32 v;
++        std::memcpy(&v, p + x, 4);
++        v = dark[v & 255] | (Uint32)dark[(v >> 8) & 255] << 8 | (Uint32)dark[(v >> 16) & 255] << 16 | (Uint32)dark[v >> 24] << 24;
++        std::memcpy(p + x, &v, 4);
++      }
++    _record_dirty_rect(0, 0, sw, sh);
++    return;
++  }
++
+   SDL_SetRenderDrawBlendMode(_renderer,SDL_BLENDMODE_BLEND);
+   SDL_SetRenderDrawColor(_renderer, 0, 0, 0, 150);
+   SDL_RenderFillRect(_renderer, NULL);
+diff --git a/src/graphics/Renderer.h b/src/graphics/Renderer.h
+index a8ef4df..9f1d43c 100644
+--- a/src/graphics/Renderer.h
++++ b/src/graphics/Renderer.h
+@@ -262,6 +262,11 @@ class Renderer
+     void drawSpotLight(int x, int y, Object* o, int r = 255, int g = 255, int b = 255, int upscale = 6);
+ 
+     void tintScreen();
++    // DOS-PORT (patch 0377): keep the finished 8-bit picture, and put it back.
++    // Both return false where there is nothing to do it with; then draw as usual.
++    bool keepPicture();
++    bool putBackPicture();
++    void dropPicture();
+     void flip();
+     // DOS-PORT (patch 0269, #1): organya-precache present-path probe. main()
+     // wraps the first-launch precache batch with setPresentProbeActive(true/
+@@ -553,6 +558,7 @@ class Renderer
+     //     list into a single bounding rect (still correct; just less
+     //     specific than 16 small rects).
+     void _record_dirty_rect(int dst_x, int dst_y, int dst_w, int dst_h);
++    Uint8 *_box8(); // patch 0377
+ 
+     // DOS-PORT (patch 0073, Phase 9 wave 16 Lever 3): indexed-mode state.
+     // Master palette is loaded once at initVideo(); per-asset palmap
+@@ -562,6 +568,7 @@ class Renderer
+     // primitives in Renderer.cpp can read them via the singleton.
+     bool _indexed_mode = false;
+     SDL_Palette *_master_palette = nullptr;
++    std::vector<Uint8> _kept_picture; // patch 0377: 320x240, or empty
+     std::unordered_map<std::string, std::array<Uint8, 256>> _palmap_cache;
+ 
+     // DOS-PORT (patch 0269, #1): organya-precache present-path probe counters.
+diff --git a/src/map.cpp b/src/map.cpp
+index b87844d..2ef6865 100644
+--- a/src/map.cpp
++++ b/src/map.cpp
+@@ -3145,9 +3145,16 @@ void map_draw_backdrop(bool tiles_follow)
+ // hit the cache or call the legacy DrawFastLeftLayered (which now skips
+ // the decrement). Pre-patch behavior is preserved bit-identically when
+ // cache is disabled -- both paths sum to one decrement per frame.
++// patch 0377: the tick in which the pause menu opens is still a tick of play. Without
++// it a sky that scrolls by itself came out of every pause one step behind.
++static bool backdrop_paused()
++{
++  return game.paused && game._tick_dispatch != Game::TD_GM_NORMAL_SPLIT;
++}
++
+ void _fastleft_layered_update_parscroll(Renderer *r)
+ {
+-  if ((game.mode == GM_NORMAL || game.mode == GM_TITLE) && !game.frozen && !game.paused)
++  if ((game.mode == GM_NORMAL || game.mode == GM_TITLE) && !game.frozen && !backdrop_paused())
+     if (--map.parscroll_x <= -(480 * r->scale * 2))
+       map.parscroll_x = 0;
+ }
+@@ -3160,7 +3167,7 @@ void map_backdrop_step()
+     return;
+   if (map.scrolltype == BK_FASTLEFT)
+   {
+-    if (game.mode == GM_NORMAL && !game.frozen && !game.paused)
++    if (game.mode == GM_NORMAL && !game.frozen && !backdrop_paused())
+       map.parscroll_x += 6;
+   }
+   else if (map.scrolltype == BK_FASTLEFT_LAYERS || map.scrolltype == BK_FASTLEFT_LAYERS_NOFALLLEFT)
+diff --git a/src/pause/pause.cpp b/src/pause/pause.cpp
+index 519a489..e2cc429 100644
+--- a/src/pause/pause.cpp
++++ b/src/pause/pause.cpp
+@@ -24,6 +24,7 @@ void _resume(ODItem *item, int dir)
+   game.pause(false);
+   delete dlg;
+   dlg = nullptr;
++  Renderer::getInstance()->dropPicture();
+ }
+ 
+ void _options(ODItem *item, int dir)
+@@ -45,8 +46,17 @@ void _exit(ODItem *item, int dir)
+   game.running       = false;
+ }
+ 
++// DOS-PORT (patch 0377): nothing behind the menu moves while a game is paused, so
++// the room is drawn and darkened once and then put back under the menu.
++// A fade goes on behind the menu; other screens than the room draw themselves anew.
++static bool behind_stands_still()
++{
++  return game.mode == GM_NORMAL && fade.getstate() != FS_FADING && draw_steps_in_tick() && ft_split_draw_active();
++}
++
+ bool pause_init(int param)
+ {
++  Renderer::getInstance()->dropPicture();
+   memset(lastinputs, 1, sizeof(lastinputs));
+   dlg = new Dialog();
+   dlg->AddItem("Resume", _resume);
+@@ -69,6 +79,8 @@ bool pause_init(int param)
+ void pause_tick()
+ {
+   if (dlg == nullptr) return;
++  if (!Renderer::getInstance()->putBackPicture())
++  {
+   DrawScene();
+   if (game.mode == GM_NORMAL)
+     DrawStatusBar();
+@@ -92,6 +104,9 @@ void pause_tick()
+   }
+ 
+   Renderer::getInstance()->tintScreen();
++  if (behind_stands_still())
++    Renderer::getInstance()->keepPicture();
++  }
+ 
+   dlg->RunInput();
+   if (dlg == nullptr) return;
+-- 
+2.47.3
+
