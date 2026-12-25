@@ -9,28 +9,40 @@ internal docs and git history; this file keeps the user-facing summary.
 
 ### Fixed
 
+- **The last fight against the Undead Core shows its hits to the end.** Once
+  Misery had fallen, the damage numbers and the smoke of your hits on the Core
+  were missing. They are back; the fight itself is the same.
+- **The game could hang when somebody took the weapon you had just put away.**
+  It happened if you switched weapons and started the talk within a tenth of a
+  second, for example at the gunsmith's with the Polar Star. We have seen it
+  in DOSBox-X, with 1.8.4 too.
+- **The room behind the pause menu is dark again and stands still.** With 256
+  colours the darkening was missing, and enemies that had just been hit went
+  on shaking behind the menu.
+- **The Blade at level 3 puts its star where it hits.** The star of a slash's
+  last hit could appear somewhere else.
+- **Ironhead no longer flickers away when he is beaten.** For the pink moments
+  after the last hit he had no picture, and some of the smoke appeared in the
+  wrong place.
+- **Small hopping critters look the right way at the top of a jump.** What they
+  showed there depended on memory, and so did the blocks that count down and
+  blow up.
+- **Short key taps count on slow machines.** A tap that began and ended within
+  one slow frame was lost.
 - **Closing Options could end the game.** If you opened Options from the pause
   menu and left it with Esc straight back into play, the game could stop with
   an error, and everything since the last save was gone. It needs a machine
   that draws the room faster than 50 pictures a second, and we have only seen
   it in DOSBox-X. 1.8.3 and 1.8.4 have this fault. When the pause menu
   closed, the same thing could show as a short black picture.
-- **The room behind the pause menu is dark again and stands still.** With 256
-  colours the darkening was missing, and enemies that had just been hit went
-  on shaking behind the menu.
-- **The game could hang when somebody took the weapon you had just put away.**
-  It happened if you switched weapons and started the talk within a tenth of a
-  second, for example at the gunsmith's with the Polar Star. We have only
-  seen it in our test build.
-- **Five things asked for a picture that does not exist:** the small hopping
-  critters at the top of a jump, the blocks that count down and blow up, the
-  Undead Core with its smoke, and the last hit of the Blade at level 3. What
-  they got depended on memory: a critter could look the wrong way for a moment,
-  and the star of a Blade hit could appear in the wrong place.
-- **Memory checkers over the whole test set:** the sound could still read its
-  samples for a moment after they were freed on the way out, four values
-  started as whatever was in memory, and the slope table was read just past its
-  edge at the border of a room. We have not seen any of them do harm.
+
+### Changed
+
+- **Faster drawing and room changes.** The game does less work per picture and
+  per object, copies whole tiles in one go, draws the backdrop only where it
+  shows, and no longer draws a picture when nothing has moved on.
+- **Gravis UltraSound:** the instruments stay on the card between songs, so a
+  new song should no longer stop the game for seconds. Tested in DOSBox-X only.
 
 ### Removed
 
@@ -38,6 +50,9 @@ internal docs and git history; this file keeps the user-facing summary.
   drawing, which the 256-colour picture does not have. Switched on, it showed
   nothing and only slowed the game down. A saved "on" is kept in
   `SETTINGS.DAT` and counts again with 16-bit colour.
+
+Also: a few places that read memory they should not have are repaired. We found
+them with memory checkers and have not seen them do harm.
 
 ## [1.8.4] - 2026-12-24
 
