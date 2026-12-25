@@ -5,6 +5,17 @@ All notable changes to DOSKUTSU are documented here. Format follows [Keep a Chan
 Per-wave performance detail, measurement logs, and analysis live in the project's
 internal docs and git history; this file keeps the user-facing summary.
 
+## [Unreleased]
+
+### Fixed
+
+- **Closing Options could end the game.** If you opened Options from the pause
+  menu and left it with Esc straight back into play, the game could stop with
+  an error, and everything since the last save was gone. It needs a machine
+  that draws the room faster than 50 pictures a second, and we have only seen
+  it in DOSBox-X. 1.8.3 and 1.8.4 have this fault. When the pause menu
+  closed, the same thing could show as a short black picture.
+
 ## [1.8.4] - 2026-12-24
 
 The Core fight can be seen again. Two smaller repairs: what another program
