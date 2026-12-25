@@ -26,6 +26,9 @@ internal docs and git history; this file keeps the user-facing summary.
   critters at the top of a jump, the blocks that count down and blow up, and
   the Undead Core with its smoke. What they got depended on memory: a
   critter could look the wrong way for a moment.
+- **Memory checkers over the whole test set:** the sound could still read its
+  samples for a moment after they were freed on the way out, and four values
+  started as whatever was in memory. We have not seen either do any harm.
 
 ### Removed
 

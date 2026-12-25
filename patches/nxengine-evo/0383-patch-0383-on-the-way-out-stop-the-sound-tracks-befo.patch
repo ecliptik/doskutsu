@@ -1,0 +1,63 @@
+From 270fc5cedb6cd901d1111522d1966998b39e73de Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Fri, 25 Dec 2026 09:14:05 -0800
+Subject: [PATCH] patch 0383 -- on the way out, stop the sound tracks before
+ freeing the sounds
+
+Pixtone::shutdown freed the samples while tracks could still be mixing them, so
+the last moments of sound could be read from memory already given back
+(heap-use-after-free, 100 of the Linux test runs). Same calls, other order.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/sound/Pixtone.cpp | 27 ++++++++++++++-------------
+ 1 file changed, 14 insertions(+), 13 deletions(-)
+
+diff --git a/src/sound/Pixtone.cpp b/src/sound/Pixtone.cpp
+index 415a5bd..14d48e0 100644
+--- a/src/sound/Pixtone.cpp
++++ b/src/sound/Pixtone.cpp
+@@ -1219,6 +1219,20 @@ void Pixtone::shutdown()
+   // create a nastier double-free (mixer doesn't tolerate it as gracefully
+   // as SDL2_mixer apparently did). Keep the same observable behavior at
+   // process exit.
++  // patch 0383: the tracks first, they still read the sounds freed below.
++  // DOS-PORT: tear down the track pool. MIX_DestroyTrack pairs with
++  // MIX_CreateTrack from init(). Run before SoundManager::shutdown
++  // destroys the mixer (Pixtone::shutdown is called from SoundManager::
++  // shutdown before MIX_DestroyMixer, so order is correct).
++  for (int i = 0; i < PIXTONE_TRACK_POOL_SIZE; ++i)
++  {
++    if (_track_pool[i])
++    {
++      MIX_DestroyTrack(_track_pool[i]);
++      _track_pool[i] = nullptr;
++    }
++  }
++
+   for (uint32_t i = 0; i <= NUM_SOUNDS; i++)
+   {
+     if (_sound_fx[i].chunk)
+@@ -1247,19 +1261,6 @@ void Pixtone::shutdown()
+       }
+     }
+   }
+-
+-  // DOS-PORT: tear down the track pool. MIX_DestroyTrack pairs with
+-  // MIX_CreateTrack from init(). Run before SoundManager::shutdown
+-  // destroys the mixer (Pixtone::shutdown is called from SoundManager::
+-  // shutdown before MIX_DestroyMixer, so order is correct).
+-  for (int i = 0; i < PIXTONE_TRACK_POOL_SIZE; ++i)
+-  {
+-    if (_track_pool[i])
+-    {
+-      MIX_DestroyTrack(_track_pool[i]);
+-      _track_pool[i] = nullptr;
+-    }
+-  }
+ }
+ 
+ // DOS-PORT: returns true the FIRST time a given slot is reported unrendered,
+-- 
+2.47.3
+
