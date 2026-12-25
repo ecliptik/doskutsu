@@ -18,6 +18,14 @@ internal docs and git history; this file keeps the user-facing summary.
 - **The room behind the pause menu is dark again and stands still.** With 256
   colours the darkening was missing, and enemies that had just been hit went
   on shaking behind the menu.
+- **The game could hang when somebody took the weapon you had just put away.**
+  It happened if you switched weapons and started the talk within a tenth of a
+  second, for example at the gunsmith's with the Polar Star. We have only
+  seen it in our test build.
+- **Three things on screen asked for a picture that does not exist:** the small
+  hopping critters at the top of a jump, the blocks that count down and blow
+  up, and the smoke of the Undead Core. What they got depended on memory: a
+  critter could look the wrong way for a moment.
 
 ### Removed
 
