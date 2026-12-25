@@ -22,12 +22,13 @@ internal docs and git history; this file keeps the user-facing summary.
   It happened if you switched weapons and started the talk within a tenth of a
   second, for example at the gunsmith's with the Polar Star. We have only
   seen it in our test build.
-- **Four things asked for a picture that does not exist:** the small hopping
-  critters at the top of a jump, the blocks that count down and blow up, and
-  the Undead Core with its smoke. What they got depended on memory: a
-  critter could look the wrong way for a moment.
+- **Five things asked for a picture that does not exist:** the small hopping
+  critters at the top of a jump, the blocks that count down and blow up, the
+  Undead Core with its smoke, and the last hit of the Blade at level 3. What
+  they got depended on memory: a critter could look the wrong way for a moment,
+  and the star of a Blade hit could appear in the wrong place.
 - **Memory checkers over the whole test set:** the sound could still read its
-  samples for a moment after they were freed on the way out, and four values
+  samples for a moment after they were freed on the way out, four values
   started as whatever was in memory, and the slope table was read just past its
   edge at the border of a room. We have not seen any of them do harm.
 
