@@ -1,0 +1,100 @@
+From 2f19d7463e8adda4072c33c2369adb7a2bd8c121 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Thu, 24 Dec 2026 19:55:53 -0800
+Subject: [PATCH] patch 0375 -- the state recorder sees the hero's shots
+
+The recorder (0338) walked firstobject's list. The player's shots are not in
+it, only in bullets[] and the drawing list, so a difference in a shot showed
+only once it had hit something. They are now part of the objects checksum.
+
+Shown both ways: one shot moved by 1/512 pixel for a single tick. The old
+recorder reports no difference, this one reports exactly that tick.
+A recording made before this patch does not compare with one made after it.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/statehash.cpp | 45 ++++++++++++++++++++++++++++++++-------------
+ 1 file changed, 32 insertions(+), 13 deletions(-)
+
+diff --git a/src/statehash.cpp b/src/statehash.cpp
+index 061d1c1..8b55b6d 100644
+--- a/src/statehash.cpp
++++ b/src/statehash.cpp
+@@ -11,6 +11,9 @@
+ // object count|hp, then checksums: player, objects, carets, scroll, tiles,
+ // flags, script, misc, aivar, and one for fields only drawing code reads.
+ // Fields are visited one by one; pointers become list positions, not addresses.
++// DOS-PORT (patch 0375): the player's shots are part of the objects checksum.
++// They are not in firstobject's list, only in bullets[] and the drawing list, so
++// until then a difference in a shot showed only once it had hit something.
+ #include "ObjManager.h"
+ #include "caret.h"
+ #include "common/misc.h"
+@@ -55,6 +58,8 @@ uint32_t objidx(const Object *t)
+   uint32_t i = 1;
+   for (Object *o = firstobject; o; o = o->next, ++i)
+     if (o == t) return i;
++  for (i = 0; i < 64; ++i)
++    if (bullets[i] == t) return 0x4000u + i; // patch 0375
+   return 0xFFFFu; // points at something no longer in the list
+ }
+ 
+@@ -74,6 +79,23 @@ void hash_object(int c, Object *o)
+   put(c, "linked", objidx(o->linkedobject));
+   put(H_PTR, "whohit", objidx(o->whohit));
+ }
++
++void hash_aivar(Object *o)
++{
++  uint32_t w[16];
++  size_t sz = sizeof(o->curly) > sizeof(o->shot) ? sizeof(o->curly) : sizeof(o->shot);
++  std::memcpy(w, &o->shot, sz);
++  for (size_t i = 0; i < sz / 4; ++i)
++  {
++    uint32_t v = w[i];
++    if (v > 0x10000u)
++    {
++      uint32_t k = objidx((const Object *)(uintptr_t)v);
++      if (k != 0xFFFFu) v = 0x80000000u | k;
++    }
++    put(H_AIVAR, "w", v);
++  }
++}
+ } // namespace
+ 
+ void statehash_tick(int tick)
+@@ -131,21 +153,18 @@ void statehash_tick(int tick)
+     if (o == player) continue;
+     ++n;
+     hash_object(H_OBJ, o);
+-    uint32_t w[16];
+-    size_t sz = sizeof(o->curly) > sizeof(o->shot) ? sizeof(o->curly) : sizeof(o->shot);
+-    std::memcpy(w, &o->shot, sz);
+-    for (size_t i = 0; i < sz / 4; ++i)
+-    {
+-      uint32_t v = w[i];
+-      if (v > 0x10000u)
+-      {
+-        uint32_t k = objidx((const Object *)(uintptr_t)v);
+-        if (k != 0xFFFFu) v = 0x80000000u | k;
+-      }
+-      put(H_AIVAR, "w", v);
+-    }
++    hash_aivar(o);
+     if (g_text) std::fprintf(g_txt, "\n");
+   }
++  // patch 0375: the player's shots, by their place in the table
++  for (int i = 0; i < 64; ++i)
++    if (Object *o = bullets[i])
++    {
++      put(H_OBJ, "shot", i);
++      hash_object(H_OBJ, o);
++      hash_aivar(o);
++      if (g_text) std::fprintf(g_txt, "\n");
++    }
+   put(H_OBJ, "count", n);
+ 
+   for (Caret *k = firstcaret; k; k = k->next)
+-- 
+2.47.3
+
