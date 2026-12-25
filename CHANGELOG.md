@@ -22,9 +22,9 @@ internal docs and git history; this file keeps the user-facing summary.
   It happened if you switched weapons and started the talk within a tenth of a
   second, for example at the gunsmith's with the Polar Star. We have only
   seen it in our test build.
-- **Three things on screen asked for a picture that does not exist:** the small
-  hopping critters at the top of a jump, the blocks that count down and blow
-  up, and the smoke of the Undead Core. What they got depended on memory: a
+- **Four things asked for a picture that does not exist:** the small hopping
+  critters at the top of a jump, the blocks that count down and blow up, and
+  the Undead Core with its smoke. What they got depended on memory: a
   critter could look the wrong way for a moment.
 
 ### Removed
