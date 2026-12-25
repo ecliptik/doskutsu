@@ -5,6 +5,52 @@ All notable changes to DOSKUTSU are documented here. Format follows [Keep a Chan
 Per-wave performance detail, measurement logs, and analysis live in the project's
 internal docs and git history; this file keeps the user-facing summary.
 
+## [1.8.4] - 2026-12-24
+
+The Core fight can be seen again. Two smaller repairs: what another program
+left in memory no longer slows the start or changes small details in the game.
+
+### Fixed
+
+- **Under water the Core fight was black.** When the water rises in the
+  Core, everything below the surface disappeared: the boss, Curly, your
+  own character and the room. Only the damage numbers were left. The game
+  also ran in slow motion for as long as the water was up. The water is
+  now see-through, as in the original, and drawing it no longer holds
+  the game up: in DOSBox-X, the fight up to the first high water took
+  about a minute and a half instead of more than six. Every release since
+  1.0.0 has this fault. The Dark Place, the room before the Core, uses the
+  same water.
+  `SDL_HINT_DOS_PATTERN_FAST=0` brings the old drawing back.
+- **Starting the game could take much longer than usual.** DOSKUTSU read
+  the clock with settings that the program before it had left in memory.
+  With an unlucky leftover, loading took about 15 seconds longer in our
+  test, and the date in the log was wrong. The game now uses the time
+  DOS shows. If you set `TZ` yourself, it still counts.
+- **Small things could behave differently from one start to the next.**
+  This also came from what the program before had left in memory. The most
+  our recorded games showed was a puff of smoke that drifted differently
+  and two small objects that disappeared a moment earlier or later.
+  Your character's position and health were never affected.
+
+Your saves and settings work as before.
+
+### Tested
+
+- In DOSBox-X only. This release has not been tried on a real machine.
+- The Core fight, played from a recording from the first shot to the end
+  of the boss and a little beyond, with the water rising and full. The
+  sound was recorded too, and it is there from start to end.
+- The water compared with NXEngine-evo on Linux: same pattern, same
+  colours, and the room, the boss and Curly visible behind it.
+- Six other recorded games and the Core fight up to the high water, with
+  a sound card in the emulator: the game ran the same as in 1.8.3.
+- All these recordings again after three programs that fill the memory,
+  this time without a sound card: the same every time.
+- Under MS-DOS 6.22 on a copy of a real machine's disk: the start, a
+  save made with 1.8.3, and saving again.
+- Not tested: a real machine, and how fast the Core fight now runs there.
+
 ## [1.8.3] - 2026-12-22
 
 Safer saves: a full or write-protected disk no longer costs you a save or
