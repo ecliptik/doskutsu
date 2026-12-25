@@ -19,6 +19,13 @@ internal docs and git history; this file keeps the user-facing summary.
   colours the darkening was missing, and enemies that had just been hit went
   on shaking behind the menu.
 
+### Removed
+
+- **Options > Graphics > Lights, with 256 colours.** Lights needs see-through
+  drawing, which the 256-colour picture does not have. Switched on, it showed
+  nothing and only slowed the game down. A saved "on" is kept in
+  `SETTINGS.DAT` and counts again with 16-bit colour.
+
 ## [1.8.4] - 2026-12-24
 
 The Core fight can be seen again. Two smaller repairs: what another program
