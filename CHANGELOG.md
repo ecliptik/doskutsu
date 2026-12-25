@@ -21,9 +21,9 @@ internal docs and git history; this file keeps the user-facing summary.
   on shaking behind the menu.
 - **The Blade at level 3 puts its star where it hits.** The star of a slash's
   last hit could appear somewhere else.
-- **Ironhead no longer flickers away when he is beaten.** For the pink moments
-  after the last hit he had no picture, and some of the smoke appeared in the
-  wrong place.
+- **Ironhead shows the right picture when he is beaten.** For a few moments
+  right after the last hit he was drawn wrongly, a few pixels off. The smoke
+  covers much of it.
 - **Small hopping critters look the right way at the top of a jump.** What they
   showed there depended on memory, and so did the blocks that count down and
   blow up.
