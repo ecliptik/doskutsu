@@ -28,7 +28,8 @@ internal docs and git history; this file keeps the user-facing summary.
   critter could look the wrong way for a moment.
 - **Memory checkers over the whole test set:** the sound could still read its
   samples for a moment after they were freed on the way out, and four values
-  started as whatever was in memory. We have not seen either do any harm.
+  started as whatever was in memory, and the slope table was read just past its
+  edge at the border of a room. We have not seen any of them do harm.
 
 ### Removed
 
